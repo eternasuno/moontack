@@ -48,7 +48,7 @@ moontack（单个可执行文件）
 | --- | --- |
 | `crates/moontack/` | 程序入口、启动器角色、插件组合 |
 | `crates/moontack-lua/src/lib.rs` | Bevy 插件：注册、默认模型、确认、命令输出 |
-| `crates/moontack-lua/src/vm.rs` | VM 创建、插件线程、`agent.*`、`require`、超时 |
+| `crates/moontack-lua/src/vm.rs` | VM 创建、插件线程、`agent.*`、`require`、超时、中断 |
 | `crates/moontack-lua/src/host.rs` | 注入函数 |
 | `crates/custom-provider/` | 取自 rig 的 `corpus/base/src/custom_provider.rs`，改为接收 Lua 传来的配置、不再读文件；升级 rig 时与上游对照 |
 | `.lab/`（不进 git） | rig 源码、开发用的配置和数据目录 |
@@ -117,7 +117,8 @@ require("rss").setup()
 - **调用时机**：`agent.*` 只能在 `init.lua` 加载期间调用；`run_lua` 里没有 `agent`。
 - **返回值**：字符串按 UTF-8 返回，无效字节会被替换；nil 变成空字符串；其他值转成 JSON，不能转换时报错。
 - **错误**：回调报错会作为工具结果返回给模型；`init.lua` 报错时显示提示，保留报错前已完成的配置和注册，agent 照常启动。设置的值不合法时，rig 会拒绝启动并说明原因。
-- **超时**：加载、工具、命令、`run_lua` 每次从开始执行起有 30 秒（`CALL_TIMEOUT`），不含排队。文件读写等阻塞操作和进程清理可能使实际时间更长。常驻 VM 超时后，已修改的 Lua 状态不会回滚。
+- **超时**：加载、工具、命令、`run_lua` 每次从开始执行起有 30 秒（`CALL_TIMEOUT`），不含排队。文件读写等阻塞操作和进程清理可能使实际时间更长。常驻 VM 超时或中断后，已修改的 Lua 状态不会回滚。
+- **中断**：中断对话会停止正在运行的工具：`sh` 的进程组先收到 SIGTERM，2 秒后仍未退出则强制结束；Lua 代码随即停止；排队中的调用不再执行。正在进行的 `http.get` 要等到返回或超时，斜杠命令不受影响。
 - **确认**：`write`、`edit`、`shell`、`run_lua` 每次都要确认；插件工具只在 `confirm = true` 时确认。插件工具内部调用 `sh`、`fs.write` 不会再次确认。
 
 ## 搭建环境
@@ -176,14 +177,16 @@ cargo run -p moontack -- -p "/rss"
 
 ### 2. 修正中断
 
-插件工具在常驻线程执行，不在 rig `blocking` 的进程 `Scope` 里，中断后 `sh` 会继续运行。`run_lua` 的 `sh` 会被停止，但它的 Lua 代码仍会继续运行到超时。
+修正前，插件工具在常驻线程执行，不在 rig `blocking` 的进程 `Scope` 里，中断后 `sh` 会继续运行；`run_lua` 的 `sh` 会被停止，但它的 Lua 代码仍会继续运行到超时。
 
-- [ ] 在 `blocking` 内取 `Scope::current()`，随任务传到 VM 线程，用 `scope.enter(...)` 执行回调。
-- [ ] 改用 `DynamicTool::new_with_context` 取得 `CancelToken`，在任务出队时和 Lua interrupt 中检查，两类工具都适用。
+- [x] 在 `blocking` 内取 `Scope::current()`，随任务传到 VM 线程，用 `scope.enter(...)` 执行回调。
+- [x] 改用 `DynamicTool::new_with_context` 取得 `CancelToken`，在任务出队时和 Lua interrupt 中检查，两类工具都适用。
 
 不在范围内：正在进行的 `http.get` 等到返回或超时；斜杠命令不随对话中断；脚本主动留在后台的进程不保证结束。
 
 完成标准，均有触发真实中断的自动化测试：`sh` 的进程组在 rig 的宽限期（至少 2 秒）后、原定超时前结束；Lua 死循环停止；排队中的调用不再执行；之后的调用正常。
+
+**已完成**（2026-12-26，aarch64 macOS）。由 `crates/moontack-lua/src/tests.rs` 里以 `stop_turn_` 开头的测试覆盖。rig 默认逐个执行同一轮里的插件工具调用，所以排队用斜杠命令占用 VM 来测。
 
 ### 3. 验证发布版
 
@@ -207,6 +210,7 @@ cargo run -p moontack -- -p "/rss"
 
 - **rig 变动快**：版本间有破坏性改动，锁定 `ba13f96`。自写的启动器依赖 rig 的启动协议，升级时要与 `rig-cli/src/run.rs` 对照，并重跑全部测试和测量。
 - **Lua 代码受信任**：Lua 沙箱不是安全边界。`init.lua` 和它加载的模块启动时直接执行，不经确认；批准 agent 修改这些文件，等于允许它在以后每次启动时执行代码。
+- **单次原生调用不能中途停止**：中断和超时只在 Lua 代码执行时检查。一次很慢的 `string.find` 之类的调用要等它返回才会停，期间其他插件工具和命令都要等待。
 - **设置报错会提到 `settings.toml`**：设置经 rig 的 TOML 接口注入，值不合法时，rig 的提示里写的是这个文件名。
 - **个别提示仍写着 rig**：`moontack replay` 的帮助和报错、`--json` 的协议提示，以及拒绝启动时的 `rig:` 前缀都写死在 rig 里，没有公开接口可改。
 - **切换失败会结束后台任务**：切换到的会话无法启动而退回原会话时，原会话留在后台的任务会被结束，与 rig 的行为一致。

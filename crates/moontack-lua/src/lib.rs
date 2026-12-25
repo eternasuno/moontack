@@ -10,7 +10,7 @@ use bevy_tasks::AsyncComputeTaskPool;
 use rig_basics::approval::{ApprovalPlugin, Approved, NeedsApproval};
 use rig_harness::prelude::*;
 use rig_harness::rig_core::message::ToolName;
-use rig_harness::rig_core::tool::{DynamicTool, ToolExecutionError, ToolOutput};
+use rig_harness::rig_core::tool::{CancelToken, DynamicTool, ToolExecutionError, ToolOutput};
 use rig_harness::rig_ecs::commands::{Args, SlashCommand};
 use rig_harness::rig_ecs::tasks::{Done, Running, Wake};
 
@@ -154,18 +154,26 @@ fn add_run_lua(world: &mut World, config: VmConfig) -> Result<(), String> {
         "properties": { "code": { "type": "string" } },
         "required": ["code"]
     });
-    let tool = DynamicTool::new(name, RUN_LUA_DESCRIPTION, parameters, move |arguments| {
-        let config = config.clone();
-        Box::pin(blocking(move || {
-            let code = arguments["code"]
-                .as_str()
-                .ok_or_else(|| ToolExecutionError::other("code must be a string"))?;
-            config
-                .run(code)
-                .map(ToolOutput::text)
-                .map_err(|error| ToolExecutionError::other(error.to_string()))
-        }))
-    });
+    let tool = DynamicTool::new_with_context(
+        name,
+        RUN_LUA_DESCRIPTION,
+        parameters,
+        move |context, arguments| {
+            let token = context.scope::<CancelToken>();
+            let config = config.clone();
+
+            Box::pin(blocking(move || {
+                let code = arguments["code"]
+                    .as_str()
+                    .ok_or_else(|| ToolExecutionError::other("code must be a string"))?;
+
+                config
+                    .run(code, token)
+                    .map(ToolOutput::text)
+                    .map_err(|error| ToolExecutionError::other(error.to_string()))
+            }))
+        },
+    );
     let (definition, handler, _) = tool.into_parts();
     world
         .spawn_tool(definition, handler, ToolOptions::default())
@@ -185,15 +193,22 @@ fn add_tool(world: &mut World, vm: &PluginVm, spec: ToolSpec) -> Result<(), Stri
         ToolName::new(&name).map_err(|error| format!("Lua tool `{name}` skipped: {error}"))?;
     let vm = vm.clone();
     let called = name.clone();
-    let tool = DynamicTool::new(tool_name, description, parameters, move |arguments| {
-        let vm = vm.clone();
-        let name = called.clone();
-        Box::pin(blocking(move || {
-            vm.call_tool(name, arguments)
-                .map(ToolOutput::text)
-                .map_err(ToolExecutionError::other)
-        }))
-    });
+    let tool = DynamicTool::new_with_context(
+        tool_name,
+        description,
+        parameters,
+        move |context, arguments| {
+            let token = context.scope::<CancelToken>();
+            let vm = vm.clone();
+            let name = called.clone();
+
+            Box::pin(blocking(move || {
+                vm.call_tool(name, arguments, token)
+                    .map(ToolOutput::text)
+                    .map_err(ToolExecutionError::other)
+            }))
+        },
+    );
     let (definition, handler, _) = tool.into_parts();
     world
         .spawn_tool(definition, handler, ToolOptions::default())

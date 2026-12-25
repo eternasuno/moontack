@@ -64,6 +64,10 @@ fn app_with(
 }
 
 fn setup_with(name: &str, init: Option<&str>) -> (Home, LuaSetup) {
+    setup_with_timeout(name, init, Duration::from_millis(300))
+}
+
+fn setup_with_timeout(name: &str, init: Option<&str>, timeout: Duration) -> (Home, LuaSetup) {
     let home = scratch_home(name);
     let root = home.root().to_path_buf();
     fs::create_dir_all(root.join("lua")).unwrap();
@@ -80,7 +84,7 @@ fn setup_with(name: &str, init: Option<&str>) -> (Home, LuaSetup) {
         project: ProjectRoot(project),
         processes: Processes::default(),
     };
-    (home, load_with_timeout(env, Duration::from_millis(300)))
+    (home, load_with_timeout(env, timeout))
 }
 
 fn app_from_setup(
@@ -131,6 +135,203 @@ fn approved_calls(name: &str, scripts: &[(&str, &str)]) -> App {
     assert_eq!(app.world().resource::<Answers>().asked.len(), scripts.len());
 
     app
+}
+
+fn interrupt_app(
+    name: &str,
+    init: &str,
+    tool: &str,
+    args: serde_json::Value,
+) -> (App, Entity, PathBuf) {
+    let model = Model::from_stream_turns([
+        calls("first", tool, args),
+        calls("next", "add", json!({ "a": 32, "b": 10 })),
+        reply("done"),
+    ]);
+    let init = format!("{INIT}\n{init}");
+    let (home, setup) = setup_with_timeout(name, Some(&init), Duration::from_secs(20));
+    let (app, agent, _) = app_from_setup(home, setup, &model, usize::from(tool == "run_lua"));
+    let project = app.world().resource::<ProjectRoot>().0.clone();
+
+    (app, agent, project)
+}
+
+fn poll(app: &mut App, waiting_for: &str, mut ready: impl FnMut(&mut World) -> bool) {
+    let started = Instant::now();
+
+    loop {
+        app.update();
+        assert!(
+            started.elapsed() < Duration::from_secs(6),
+            "timed out waiting for {waiting_for}"
+        );
+
+        if ready(app.world_mut()) {
+            break;
+        }
+
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn check_next_turn(app: &mut App, agent: Entity) {
+    poll(app, "interrupted turn to end", |world| {
+        world.resource::<Ended>().0.len() == 1
+    });
+    send(app, agent, "Add.");
+    poll(app, "next turn to finish", |world| {
+        world.resource::<Ended>().0.len() == 2
+    });
+    assert_eq!(output(app, "next"), "42");
+}
+
+const SHELL: &str = r#"sh("trap '' TERM; sleep 30 & echo $$ > shell.pid; wait")"#;
+
+struct ShellGroup(String);
+
+impl Drop for ShellGroup {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let _ = std::process::Command::new("/bin/kill")
+                .args(["-KILL", "--", &self.0])
+                .output();
+        }
+    }
+}
+
+fn group_alive(group: &ShellGroup) -> bool {
+    std::process::Command::new("/bin/kill")
+        .args(["-0", "--", &group.0])
+        .output()
+        .unwrap()
+        .status
+        .success()
+}
+
+fn check_shell_interrupt(mut app: App, agent: Entity, project: PathBuf) {
+    send(&mut app, agent, "Run.");
+    let path = project.join("shell.pid");
+    poll(&mut app, "shell and child to start", |_| {
+        fs::read_to_string(&path).is_ok_and(|pid| pid.ends_with('\n'))
+    });
+    let pid: u32 = fs::read_to_string(path).unwrap().trim().parse().unwrap();
+    assert!(pid > 1);
+    let group = ShellGroup(format!("-{pid}"));
+    assert!(group_alive(&group), "shell group {pid} never started");
+    app.world_mut().trigger(StopTurn::new(agent));
+    poll(&mut app, "shell process group to disappear", |_| {
+        !group_alive(&group)
+    });
+    drop(group);
+    check_next_turn(&mut app, agent);
+}
+
+#[test]
+fn stop_turn_kills_plugin_shell_group() {
+    let init = format!(
+        r#"agent.tool({{ name = "block", description = "Run shell", run = function() {SHELL} end }})"#
+    );
+    let (app, agent, project) = interrupt_app("plugin_shell", &init, "block", json!({}));
+    check_shell_interrupt(app, agent, project);
+}
+
+#[test]
+fn stop_turn_kills_run_lua_shell_group() {
+    let (app, agent, project) = interrupt_app("lua_shell", "", "run_lua", json!({ "code": SHELL }));
+    check_shell_interrupt(app, agent, project);
+}
+
+#[test]
+fn stop_turn_interrupts_plugin_loop() {
+    let init = r#"
+        agent.tool({ name = "block", description = "Spin", run = function()
+            fs.write("started", "")
+            while true do pcall(function() while true do end end) end
+        end })
+    "#;
+    let (mut app, agent, project) = interrupt_app("plugin_loop", init, "block", json!({}));
+    send(&mut app, agent, "Run.");
+    poll(&mut app, "plugin loop to start", |_| {
+        project.join("started").exists()
+    });
+    app.world_mut().trigger(StopTurn::new(agent));
+    check_next_turn(&mut app, agent);
+}
+
+#[test]
+fn stop_turn_interrupts_run_lua_loop() {
+    let code = r#"
+        local count = 0
+        while true do
+            pcall(function()
+                while true do
+                    count += 1
+                    fs.write("count", tostring(count))
+                end
+            end)
+        end
+    "#;
+    let (mut app, agent, project) =
+        interrupt_app("lua_loop", "", "run_lua", json!({ "code": code }));
+    let path = project.join("count");
+    send(&mut app, agent, "Run.");
+    poll(&mut app, "run_lua counter to advance", |_| {
+        fs::read_to_string(&path).is_ok_and(|value| value.parse::<u64>().is_ok_and(|n| n > 1))
+    });
+    app.world_mut().trigger(StopTurn::new(agent));
+    let mut last = String::new();
+    let mut changed = Instant::now();
+    poll(&mut app, "run_lua counter to stop", |_| {
+        let value = fs::read_to_string(&path).unwrap();
+
+        if value != last {
+            last = value;
+            changed = Instant::now();
+        }
+
+        !last.is_empty() && changed.elapsed() >= Duration::from_millis(500)
+    });
+}
+
+struct Release(PathBuf);
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        let _ = fs::write(&self.0, "");
+    }
+}
+
+#[test]
+fn stop_turn_skips_queued_plugin_call() {
+    let init = r#"
+        agent.command("hold", "Hold VM", function()
+            fs.write("holding", "")
+            while not pcall(fs.read, "release") do end
+
+            return "released"
+        end)
+        agent.tool({ name = "mark", description = "Mark", run = function()
+            fs.write("marker", "")
+        end })
+    "#;
+    let (mut app, agent, project) = interrupt_app("queued_plugin", init, "mark", json!({}));
+    let release = Release(project.join("release"));
+    send(&mut app, agent, "/hold");
+    poll(&mut app, "slash command to hold VM", |_| {
+        project.join("holding").exists()
+    });
+    send(&mut app, agent, "Mark.");
+    poll(&mut app, "marker call to start", |world| {
+        world
+            .query_filtered::<&ToolRequest, With<Started>>()
+            .iter(world)
+            .any(|request| request.call.id.to_string() == "first")
+    });
+    app.world_mut().trigger(StopTurn::new(agent));
+    app.update();
+    drop(release);
+    check_next_turn(&mut app, agent);
+    assert!(!project.join("marker").try_exists().unwrap());
 }
 
 #[test]

@@ -2,12 +2,14 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use mlua::{Function, Lua, Table, Value, VmState};
 
 use rig_harness::prelude::{Processes, ProjectRoot};
+use rig_harness::rig_core::tool::CancelToken;
+use rig_harness::rig_tools::process::Scope;
 
 use crate::{host, options::Options};
 
@@ -20,10 +22,10 @@ pub struct VmConfig {
 }
 
 impl VmConfig {
-    fn create(&self) -> mlua::Result<(Lua, Deadline)> {
+    fn create(&self, current: CurrentToken) -> mlua::Result<(Lua, Deadline)> {
         let lua = Lua::new();
         let deadline = Rc::new(Cell::new(Instant::now() + self.timeout));
-        stop_at_deadline(&lua, deadline.clone(), self.timeout);
+        install_interrupt(&lua, current, deadline.clone(), self.timeout);
         host::install(
             &lua,
             self.project.clone(),
@@ -40,8 +42,8 @@ impl VmConfig {
         Ok((lua, deadline))
     }
 
-    pub fn run(&self, code: &str) -> mlua::Result<String> {
-        let (lua, _) = self.create()?;
+    pub fn run(&self, code: &str, token: Option<Arc<CancelToken>>) -> mlua::Result<String> {
+        let (lua, _) = self.create(Rc::new(RefCell::new(token)))?;
 
         result_text(&lua, lua.load(code).call(())?)
     }
@@ -81,10 +83,16 @@ type SharedRegistry = Rc<RefCell<Option<Registry>>>;
 
 pub type Deadline = Rc<Cell<Instant>>;
 
+type CurrentToken = Rc<RefCell<Option<Arc<CancelToken>>>>;
+
+const INTERRUPTED: &str = "Lua was interrupted";
+
 type Reply = Result<String, String>;
 
 struct Job {
     call: Call,
+    token: Option<Arc<CancelToken>>,
+    scope: Scope,
     reply: mpsc::Sender<Reply>,
 }
 
@@ -119,18 +127,31 @@ impl PluginVm {
         Ok((Self { jobs }, registered))
     }
 
-    pub fn call_tool(&self, name: String, arguments: serde_json::Value) -> Reply {
-        self.call(Call::Tool { name, arguments })
+    pub fn call_tool(
+        &self,
+        name: String,
+        arguments: serde_json::Value,
+        token: Option<Arc<CancelToken>>,
+    ) -> Reply {
+        self.call(Call::Tool { name, arguments }, token)
     }
 
     pub fn run_command(&self, name: String, text: String) -> Reply {
-        self.call(Call::Command { name, text })
+        self.call(Call::Command { name, text }, None)
     }
 
-    fn call(&self, call: Call) -> Reply {
+    fn call(&self, call: Call, token: Option<Arc<CancelToken>>) -> Reply {
         let stopped = || "the Lua thread stopped".to_owned();
         let (reply, answer) = mpsc::channel();
-        self.jobs.send(Job { call, reply }).map_err(|_| stopped())?;
+        let scope = Scope::current().unwrap_or_default();
+        self.jobs
+            .send(Job {
+                call,
+                token,
+                scope,
+                reply,
+            })
+            .map_err(|_| stopped())?;
 
         answer.recv().map_err(|_| stopped())?
     }
@@ -141,7 +162,8 @@ fn run_vm(
     ready: &mpsc::Sender<Result<Registered, String>>,
     jobs: &mpsc::Receiver<Job>,
 ) {
-    let loaded = config.create().and_then(|(lua, deadline)| {
+    let current = CurrentToken::default();
+    let loaded = config.create(current.clone()).and_then(|(lua, deadline)| {
         let registry = load(&lua, &config.home)?;
         Ok((lua, deadline, registry))
     });
@@ -161,15 +183,32 @@ fn run_vm(
         return;
     }
 
-    for Job { call, reply } in jobs {
+    for job in jobs {
+        if job.token.as_deref().is_some_and(CancelToken::is_cancelled) {
+            job.reply.send(Err(INTERRUPTED.to_owned())).ok();
+            continue;
+        }
+
+        current.replace(job.token);
         deadline.set(Instant::now() + config.timeout);
-        let result = run_call(&lua, &registry, call).map_err(|error| error.to_string());
-        reply.send(result).ok();
+        let result = job
+            .scope
+            .enter(|| run_call(&lua, &registry, job.call))
+            .map_err(|error| error.to_string());
+        job.reply.send(result).ok();
     }
 }
 
-fn stop_at_deadline(lua: &Lua, deadline: Deadline, timeout: Duration) {
+fn install_interrupt(lua: &Lua, current: CurrentToken, deadline: Deadline, timeout: Duration) {
     lua.set_interrupt(move |_| {
+        if current
+            .borrow()
+            .as_deref()
+            .is_some_and(CancelToken::is_cancelled)
+        {
+            return Err(mlua::Error::runtime(INTERRUPTED));
+        }
+
         if Instant::now() >= deadline.get() {
             return Err(mlua::Error::runtime(format!(
                 "Lua ran past its {timeout:?} timeout and was stopped"
