@@ -4,7 +4,7 @@ version = "0.0.0"
 edition = "2024"
 publish = false
 license-file = "LICENSE"
-description = "Copied from corpus/base/src/custom_provider.rs in rig ba13f96."
+description = "Derived from corpus/base/src/custom_provider.rs in rig ba13f96, with provider entries from Lua."
 
 [dependencies]
 rig-harness = { workspace = true }
@@ -14,4 +14,3 @@ bevy_ecs = { workspace = true }
 http = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { workspace = true }
-toml = "1"

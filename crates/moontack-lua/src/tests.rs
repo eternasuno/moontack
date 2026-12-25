@@ -7,6 +7,7 @@ use rig_basics::approval::ALLOW;
 use rig_harness::ask::{Answer, AskPlugin};
 use rig_harness::rig_core::Model;
 use rig_harness::rig_core::test_utils::{MockRuntime, MockScript};
+use rig_harness::rig_ecs::model::ModelChoice;
 use rig_harness_test_support::{
     AnswerAsks, Answers, Collected, Ended, MemoryStore, ToolOutputs, app_on, calls, collect,
     connect, log_ended, log_tool_outputs, reply, run_until, scratch_home,
@@ -58,6 +59,11 @@ fn app_with(
     init: Option<&str>,
     approvals: usize,
 ) -> (App, Entity, impl Fn(&mut App, DoneWhen)) {
+    let (home, setup) = setup_with(name, init);
+    app_from_setup(home, setup, model, approvals)
+}
+
+fn setup_with(name: &str, init: Option<&str>) -> (Home, LuaSetup) {
     let home = scratch_home(name);
     let root = home.root().to_path_buf();
     fs::create_dir_all(root.join("lua")).unwrap();
@@ -69,11 +75,23 @@ fn app_with(
         fs::write(root.join("lua/demo.lua"), DEMO).unwrap();
     }
 
+    let env = LuaEnv {
+        config_dir: root,
+        project: ProjectRoot(project),
+        processes: Processes::default(),
+    };
+    (home, load_with_timeout(env, Duration::from_millis(300)))
+}
+
+fn app_from_setup(
+    home: Home,
+    setup: LuaSetup,
+    model: &Script,
+    approvals: usize,
+) -> (App, Entity, impl Fn(&mut App, DoneWhen)) {
     let (mut app, wakes) = app_on(&MemoryStore::default());
-    app.insert_resource(ProjectRoot(project))
-        .insert_resource(RigHome(home))
-        .insert_resource(CallTimeout(Duration::from_millis(300)))
-        .add_plugins((AgentPlugin, SessionLogPlugin, CommandPlugin, LuaPlugin))
+    app.insert_resource(RigHome(home))
+        .add_plugins((AgentPlugin, SessionLogPlugin, CommandPlugin, setup.plugin))
         .init_resource::<Ended>()
         .add_observer(log_ended)
         .init_resource::<ToolOutputs>()
@@ -402,4 +420,157 @@ fn broken_init_is_reported_and_the_agent_still_answers() {
             .iter()
             .any(|notice| notice.text.contains("bad init"))
     );
+}
+
+#[test]
+fn failed_init_keeps_configuration_and_live_tools() {
+    let init = r#"
+        agent.provider({ name = "gateway" })
+        agent.config({ model = { default = "deepseek/deepseek-flash" }, demo = { active = true } })
+        agent.tool({ name = "hello", description = "Greet", run = function() return "alive" end })
+        error("boom")
+    "#;
+    let (home, setup) = setup_with("failed_init_keeps_configuration", Some(init));
+    assert_eq!(setup.providers, [json!({"name": "gateway"})]);
+    assert_eq!(
+        toml::from_str::<serde_json::Value>(&setup.settings).unwrap(),
+        json!({"demo": {"active": true}})
+    );
+
+    let model = Model::from_stream_turns([calls("greet", "hello", json!({})), reply("done")]);
+    let (mut app, agent, run) = app_from_setup(home, setup, &model, 0);
+    assert_eq!(
+        app.world().get::<ModelChoice>(agent).unwrap().0,
+        "deepseek/deepseek-flash"
+    );
+    send(&mut app, agent, "Go.");
+    run(&mut app, |world| world.resource::<Ended>().0.len() == 1);
+
+    assert_eq!(output(&app, "greet"), "alive");
+    let notices = &app.world().resource::<Collected<Notice>>().0;
+    assert!(
+        notices
+            .iter()
+            .any(|notice| notice.text.starts_with("init.lua failed: ")
+                && notice.text.contains("boom"))
+    );
+}
+
+#[test]
+fn config_merges_settings_and_excludes_model_and_prompt() {
+    let init = r#"
+        agent.config({ demo = { nested = { a = 1, b = 2 }, items = { 1, 2 } }, model = { default = "first" } })
+        agent.config({ demo = { nested = { b = 3 }, items = { 4 } }, model = { effort = "off" }, system_prompt = "Hi" })
+    "#;
+    let (_, setup) = setup_with("config_merge", Some(init));
+    assert_eq!(setup.plugin.error, None);
+    assert_eq!(setup.plugin.defaults.default.as_deref(), Some("first"));
+    assert_eq!(
+        toml::from_str::<serde_json::Value>(&setup.settings).unwrap(),
+        json!({"demo": {"nested": {"a": 1, "b": 3}, "items": [4]}})
+    );
+}
+
+#[test]
+fn config_rejects_a_table_mixing_items_and_keys() {
+    let init = "agent.config({ demo = { 1, enabled = true } })";
+    let (_, setup) = setup_with("config_mixed", Some(init));
+    assert!(
+        setup
+            .plugin
+            .error
+            .unwrap()
+            .contains("expected a string key")
+    );
+    assert_eq!(setup.settings, "");
+}
+
+#[test]
+fn init_timeout_keeps_configuration_and_live_tools() {
+    let init = r#"
+        agent.config({ model = { default = "deepseek/deepseek-flash" } })
+        agent.tool({ name = "hello", description = "Greet", run = function() return "alive" end })
+        while true do end
+    "#;
+    let (home, setup) = setup_with("init_timeout", Some(init));
+    assert!(setup.plugin.error.as_ref().unwrap().contains("timeout"));
+    assert_eq!(
+        setup.plugin.defaults.default.as_deref(),
+        Some("deepseek/deepseek-flash")
+    );
+
+    let model = Model::from_stream_turns([calls("greet", "hello", json!({})), reply("done")]);
+    let (mut app, agent, run) = app_from_setup(home, setup, &model, 0);
+    send(&mut app, agent, "Go.");
+    run(&mut app, |world| world.resource::<Ended>().0.len() == 1);
+
+    assert_eq!(output(&app, "greet"), "alive");
+}
+
+#[test]
+fn invalid_model_options_leave_previous_config_intact() {
+    for key in ["unknown", "effort"] {
+        let init = format!(
+            r#"
+            agent.config({{ flag = true, model = {{ default = "first" }} }})
+            agent.config({{ flag = false, model = {{ default = "second", {key} = "invalid" }} }})
+        "#
+        );
+        let (_, setup) = setup_with(&format!("invalid_model_{key}"), Some(&init));
+        assert!(
+            setup
+                .plugin
+                .error
+                .unwrap()
+                .contains(&format!("model.{key}"))
+        );
+        assert_eq!(setup.plugin.defaults.default.as_deref(), Some("first"));
+        assert_eq!(
+            toml::from_str::<serde_json::Value>(&setup.settings).unwrap(),
+            json!({"flag": true})
+        );
+    }
+}
+
+#[test]
+fn default_model_only_fills_missing_choices() {
+    let init = "agent.config({ model = { default = 'gateway/chat' } })";
+    let (_, setup) = setup_with("default_model", Some(init));
+    let (mut app, _) = app_on(&MemoryStore::default());
+    app.add_plugins((AgentPlugin, SessionLogPlugin, CommandPlugin, setup.plugin));
+    let new = spawn_root(app.world_mut(), ()).id();
+    let existing = spawn_root(app.world_mut(), ModelChoice("existing".to_owned())).id();
+    app.finish();
+    app.update();
+
+    assert_eq!(
+        app.world().get::<ModelChoice>(new).unwrap().0,
+        "gateway/chat"
+    );
+    assert_eq!(
+        app.world().get::<ModelChoice>(existing).unwrap().0,
+        "existing"
+    );
+}
+
+#[test]
+fn model_receives_default_or_configured_system_prompt() {
+    let custom = "agent.config({ system_prompt = 'Review code.' })";
+    for (name, init) in [
+        ("default_prompt", None),
+        ("configured_prompt", Some(custom)),
+    ] {
+        let model = Model::from_stream_turns([reply("hello")]);
+        let (mut app, agent, run) = app_with(name, &model, init, 0);
+        send(&mut app, agent, "Hi.");
+        run(&mut app, |world| world.resource::<Ended>().0.len() == 1);
+
+        let requests = model.requests();
+        let prompt = requests[0].system_instructions().unwrap();
+        if init.is_some() {
+            assert_eq!(prompt, "Review code.");
+        } else {
+            assert!(prompt.starts_with("You are Moontack,"));
+        }
+    }
 }

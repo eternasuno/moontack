@@ -5,7 +5,7 @@ description: Moontack 的开发方案与锁定版本（ba13f96）的 rig 文档�
 
 # Moontack 开发
 
-只写插件，不改 `.lab/rig` 里的源码。完成 [plan.md](plan.md) 里的事项或改变其中的行为时，同步更新它。
+Moontack 是以 rig 的 crate 为库的独立 agent，以单个可执行文件发布；所有配置和插件都用 Lua，和 Neovim 一样。不改 `.lab/rig` 里的源码；能用 Lua 实现的功能不写 Rust。完成 [plan.md](plan.md) 里的事项或改变其中的行为时，同步更新它。
 
 `rig/` 下是 rig 提交 `ba13f96`（0.48.0-rc.3）的文档原样副本，不要修改。只读与当前任务相关的文件。
 
@@ -24,5 +24,7 @@ description: Moontack 的开发方案与锁定版本（ba13f96）的 rig 文档�
 | 会话保存、恢复、分叉 | [sessions.md](rig/docs/agent/sessions.md) |
 | 终端界面 | [terminal.md](rig/docs/agent/terminal.md) |
 | 多 agent 标签页和面板 | [multiplexer.md](rig/docs/agent/multiplexer.md) |
+
+这些文档描述的是 rig 自带的启动器。Moontack 不使用其中的 `rig` 命令、`settings.toml`、插件开关、重载、更新和 `--safe`，对应行为以 [plan.md](plan.md) 为准。
 
 文档没写清楚或与行为不符时，以同一提交的源码为准。文档里指向 `plugins/`、`MIGRATING.md` 等未复制文件的链接，到 `.lab/rig` 里查；插件示例在 `.lab/rig/corpus/`。

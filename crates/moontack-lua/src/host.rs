@@ -1,7 +1,7 @@
 use std::fs;
 use std::time::{Duration, Instant};
 
-use mlua::serde::SerializeOptions;
+use mlua::serde::{DeserializeOptions, SerializeOptions};
 use mlua::{Error, Lua, LuaSerdeExt, Table, Value};
 use rig_harness::prelude::{Processes, ProjectRoot};
 use rig_harness::rig_tools::process::Spawn;
@@ -111,7 +111,7 @@ fn http_error(error: reqwest::Error) -> Error {
         return Error::runtime("HTTP timeout");
     }
 
-    Error::external(error)
+    Error::external(error.without_url())
 }
 
 pub fn from_json(lua: &Lua, value: &serde_json::Value) -> mlua::Result<Value> {
@@ -123,5 +123,9 @@ pub fn from_json(lua: &Lua, value: &serde_json::Value) -> mlua::Result<Value> {
 }
 
 pub fn encode(lua: &Lua, value: Value) -> mlua::Result<String> {
-    serde_json::to_string(&lua.from_value::<serde_json::Value>(value)?).map_err(Error::external)
+    serde_json::to_string(&to_json(lua, value)?).map_err(Error::external)
+}
+
+pub fn to_json(lua: &Lua, value: Value) -> mlua::Result<serde_json::Value> {
+    lua.from_value_with(value, DeserializeOptions::new().detect_mixed_tables(true))
 }

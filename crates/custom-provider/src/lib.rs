@@ -1,15 +1,7 @@
-//! Custom provider registration. Providers listed in `RIG_HOME/providers.toml` (a company
-//! gateway, say) become catalog vendors: each is declared, its models are added to the catalog
-//! in [`Models`] as `<name>/<model>`, and the vendor is reached through this plugin's
-//! [`Provide`], never the environment's keys for a built-in vendor. So `--model`, `/model`, its
-//! picker and completions (which leave out one whose `key_env` is unset), the remembered
-//! default, subagents and session restore take them like any built-in model. Each is reached on
-//! the wire of its `api`, at its `base_url`, with its extra `headers` and its key from
-//! `key_env` or `key_command` (run again once the token it printed expired), and priced and
-//! windowed by its own entry. `/reload` restarts the process, so it re-reads the file.
+//! Derived from corpus/base/src/custom_provider.rs in rig ba13f96.
+//! Entries from Lua's `agent.provider` register catalog models as `<name>/<model>`.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -27,25 +19,18 @@ use rig_harness::rig_core::serve::ErasedHandler;
 use rig_harness::rig_core::wasm_compat::WasmBoxedFuture;
 use serde::Deserialize;
 
-/// The file under `RIG_HOME`.
-pub const FILE: &str = "providers.toml";
-
 /// How long a token a `key_command` printed is used when it says nothing
 /// of its expiry.
 const TOKEN_LIFETIME: Duration = Duration::from_secs(300);
 
-/// Adds the providers of `RIG_HOME/providers.toml` (or of a
-/// [`CustomProviders`] inserted before it) to the catalog.
+/// Adds the providers supplied by Lua to the catalog.
 #[derive(Default)]
 pub struct CustomProviderPlugin;
 
 impl Plugin for CustomProviderPlugin {
     fn build(&self, app: &mut App) {
-        if !app.world().contains_resource::<CustomProviders>() {
-            let path = RigHome::of(app.world()).root().join(FILE);
-            app.insert_resource(CustomProviders::load(&path));
-        }
-        app.add_systems(Startup, report_problems);
+        app.init_resource::<CustomProviders>()
+            .add_systems(Startup, report_problems);
     }
 
     /// Registers the providers once every plugin's `build` ran, so the
@@ -63,9 +48,10 @@ impl Plugin for CustomProviderPlugin {
             .unwrap_or_default();
         let mut models = world.get_resource_or_init::<Models>();
         for provider in providers {
-            for spec in &provider.models {
-                models.0.catalog_mut().insert(spec.clone());
+            for model in &provider.models {
+                models.0.catalog_mut().insert(model.spec.clone());
             }
+
             let gateway = Gateway {
                 provider: Arc::clone(&provider),
                 processes: processes.clone(),
@@ -76,27 +62,32 @@ impl Plugin for CustomProviderPlugin {
     }
 }
 
-/// The configured providers, read once at startup, and what in the file
-/// could not be used.
+/// Configured providers and problems with individual Lua entries.
 #[derive(Resource, Clone, Default)]
 pub struct CustomProviders {
     /// The providers.
     pub providers: Vec<Arc<Provider>>,
-    /// Each mistake found in the file.
+    /// Each rejected entry and its reason.
     pub problems: Vec<String>,
 }
 
-/// One provider of `providers.toml`.
+/// One provider from Lua.
 pub struct Provider {
     /// The vendor its models are filed under.
     pub id: ProviderId,
+    key: KeySource,
+    headers: HeaderMap,
+    /// The models it lists; no other is reached.
+    pub models: Vec<ProviderModel>,
+}
+
+/// One model of a provider, on a wire of its own.
+pub struct ProviderModel {
+    /// The model as a catalog spec of the provider's vendor.
+    pub spec: ModelSpec,
     /// Its wire, at its URL, without a key: the key goes on each request.
     config: ProviderConfig,
     api: Api,
-    key: KeySource,
-    headers: HeaderMap,
-    /// Its models, as catalog specs of its vendor.
-    pub models: Vec<ModelSpec>,
 }
 
 /// Where a provider's key comes from.
@@ -110,7 +101,7 @@ enum KeySource {
     },
 }
 
-/// The wire a provider speaks.
+/// The wire a model is reached on.
 #[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 enum Api {
@@ -121,17 +112,12 @@ enum Api {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct File {
-    #[serde(default)]
-    provider: Vec<ProviderEntry>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ProviderEntry {
     name: String,
-    base_url: String,
-    api: Api,
+    /// For the models that name none.
+    base_url: Option<String>,
+    /// For the models that name none.
+    api: Option<Api>,
     key_env: Option<String>,
     key_command: Option<String>,
     #[serde(default)]
@@ -145,6 +131,8 @@ struct ProviderEntry {
 struct ModelEntry {
     id: String,
     name: Option<String>,
+    base_url: Option<String>,
+    api: Option<Api>,
     context_window: Option<u32>,
     max_output: Option<u32>,
     price: Option<Price>,
@@ -169,39 +157,23 @@ fn yes() -> bool {
 }
 
 impl CustomProviders {
-    /// The providers of the file at `path`; none when there is no file.
-    pub fn load(path: &Path) -> Self {
-        match std::fs::read_to_string(path) {
-            Ok(text) => Self::parse(&text),
-            Err(why) if why.kind() == std::io::ErrorKind::NotFound => Self::default(),
-            Err(why) => Self {
-                problems: vec![format!("Could not read {}: {why}.", path.display())],
-                ..Self::default()
-            },
-        }
-    }
-
-    /// The providers `text`, in the file's shape, lists.
-    pub fn parse(text: &str) -> Self {
-        let file: File = match toml::from_str(text) {
-            Ok(file) => file,
-            Err(why) => {
-                return Self {
-                    problems: vec![format!("{FILE}: {why}")],
-                    ..Self::default()
-                };
-            }
-        };
+    pub fn from_entries(entries: impl IntoIterator<Item = serde_json::Value>) -> Self {
         let mut providers = Self::default();
-        for entry in file.provider {
-            let name = entry.name.clone();
-            match Provider::new(entry) {
+        for entry in entries {
+            let provider = ProviderEntry::deserialize(&entry)
+                .map_err(|why| why.to_string())
+                .and_then(Provider::new);
+            match provider {
                 Ok(provider) => providers.providers.push(Arc::new(provider)),
-                Err(why) => providers
-                    .problems
-                    .push(format!("{FILE}: provider `{name}` skipped: {why}.")),
+                Err(why) => {
+                    let name = entry["name"].as_str().unwrap_or("?");
+                    providers
+                        .problems
+                        .push(format!("agent.provider: provider `{name}` skipped: {why}."));
+                }
             }
         }
+
         providers
     }
 }
@@ -222,39 +194,33 @@ impl Provider {
         };
         let mut headers = HeaderMap::new();
         for (name, value) in entry.headers {
-            let name = HeaderName::from_bytes(name.as_bytes())
-                .map_err(|why| format!("header `{name}`: {why}"))?;
+            let name = header_name(&name)?;
             let value =
                 HeaderValue::from_str(&value).map_err(|why| format!("header `{name}`: {why}"))?;
             headers.insert(name, value);
         }
-        let config = match entry.api {
-            Api::OpenaiChat | Api::OpenaiResponses => {
-                let route = match entry.api {
-                    Api::OpenaiResponses => Route::Responses,
-                    _ => Route::Chat,
-                };
-                let mut config = OpenAIConfig::with_key(&Dialect::gateway(id.vendor(), "", ""), "");
-                // The key is put on each request: the wire sends none.
-                config.auth = Auth::OptionalBearer;
-                ProviderConfig::OpenAi(config.with_base_url(&entry.base_url).with_route(route))
-            }
-            Api::Anthropic => {
-                let dialect = compatible(id.vendor(), "", "", None);
-                ProviderConfig::Anthropic(
-                    AnthropicConfig::with_key(&dialect, "").with_base_url(&entry.base_url),
-                )
-            }
-        };
         let models = entry
             .models
             .into_iter()
-            .map(|model| model_spec(id, model))
-            .collect();
+            .map(|model| {
+                let missing = |field| format!("model `{}` has no `{field}`", model.id);
+                let api = model.api.or(entry.api).ok_or_else(|| missing("api"))?;
+                let base_url = model
+                    .base_url
+                    .as_deref()
+                    .or(entry.base_url.as_deref())
+                    .ok_or_else(|| missing("base_url"))?;
+
+                Ok(ProviderModel {
+                    config: wire(id, api, base_url),
+                    api,
+                    spec: model_spec(id, model),
+                })
+            })
+            .collect::<Result<_, String>>()?;
+
         Ok(Self {
             id,
-            config,
-            api: entry.api,
             key,
             headers,
             models,
@@ -272,19 +238,43 @@ impl Provider {
             .filter(|(_, until)| Instant::now() < *until)
             .map(|(token, _)| token.clone())
     }
+}
 
-    /// The header the key goes in.
-    fn auth(&self, key: &str) -> Result<(HeaderName, HeaderValue), String> {
-        let (name, value) = match self.api {
-            Api::OpenaiChat | Api::OpenaiResponses => {
-                (http::header::AUTHORIZATION, format!("Bearer {key}"))
-            }
-            Api::Anthropic => (HeaderName::from_static("x-api-key"), key.to_owned()),
-        };
-        let mut value = HeaderValue::from_str(&value).map_err(|why| why.to_string())?;
-        value.set_sensitive(true);
-        Ok((name, value))
-    }
+fn header_name(name: &str) -> Result<HeaderName, String> {
+    HeaderName::from_bytes(name.as_bytes()).map_err(|why| format!("header `{name}`: {why}"))
+}
+
+fn wire(id: ProviderId, api: Api, base_url: &str) -> ProviderConfig {
+    let route = match api {
+        Api::OpenaiChat => Route::Chat,
+        Api::OpenaiResponses => Route::Responses,
+        Api::Anthropic => {
+            let dialect = compatible(id.vendor(), "", "", None);
+
+            return ProviderConfig::Anthropic(
+                AnthropicConfig::with_key(&dialect, "").with_base_url(base_url),
+            );
+        }
+    };
+    let mut config = OpenAIConfig::with_key(&Dialect::gateway(id.vendor(), "", ""), "");
+    // The key is put on each request: the wire sends none.
+    config.auth = Auth::OptionalBearer;
+
+    ProviderConfig::OpenAi(config.with_base_url(base_url).with_route(route))
+}
+
+/// The header the key goes in.
+fn auth(api: Api, key: &str) -> Result<(HeaderName, HeaderValue), String> {
+    let (name, value) = match api {
+        Api::OpenaiChat | Api::OpenaiResponses => {
+            (http::header::AUTHORIZATION, format!("Bearer {key}"))
+        }
+        Api::Anthropic => (HeaderName::from_static("x-api-key"), key.to_owned()),
+    };
+    let mut value = HeaderValue::from_str(&value).map_err(|why| why.to_string())?;
+    value.set_sensitive(true);
+
+    Ok((name, value))
 }
 
 /// A configured model as a catalog spec of the vendor `id`.
@@ -314,8 +304,7 @@ fn model_spec(id: ProviderId, model: ModelEntry) -> ModelSpec {
     spec
 }
 
-/// How a configured provider's models are reached, and the HTTP middleware
-/// that puts its headers and current key on each of its requests.
+/// How a configured provider's models are reached.
 #[derive(Clone)]
 struct Gateway {
     provider: Arc<Provider>,
@@ -323,6 +312,13 @@ struct Gateway {
     processes: Processes,
     /// Where `key_command` runs, off the request's future.
     runtime: Option<TokioRuntime>,
+}
+
+/// Puts the provider's headers and current key on each request of a model
+/// reached on `api`.
+struct RequestHeaders {
+    gateway: Gateway,
+    api: Api,
 }
 
 impl Provide for Gateway {
@@ -343,10 +339,27 @@ impl Provide for Gateway {
                 tried: vec![name.clone().into()],
             });
         }
-        let http = transport.wrap(rig_reqwest::shared().with_middleware(self.clone()));
-        let facts = ModelFacts::new(spec.clone()).with_catalog(catalog);
-        Ok(self
+
+        let model = self
             .provider
+            .models
+            .iter()
+            .find(|model| model.spec.id == spec.id)
+            .ok_or_else(|| {
+                ConnectError::Provider(format!(
+                    "agent.provider `{}` lists no model `{}`",
+                    self.provider.id.vendor(),
+                    spec.id
+                ))
+            })?;
+        let headers = RequestHeaders {
+            gateway: self.clone(),
+            api: model.api,
+        };
+        let http = transport.wrap(rig_reqwest::shared().with_middleware(headers));
+        let facts = ModelFacts::new(spec.clone()).with_catalog(catalog);
+
+        Ok(model
             .config
             .completion_handler(&spec.reference(), &spec.id, http, facts))
     }
@@ -387,7 +400,7 @@ impl Gateway {
     }
 }
 
-impl HttpMiddleware for Gateway {
+impl HttpMiddleware for RequestHeaders {
     fn before_request_headers<'a>(
         &'a self,
         _exchange: Exchange<'a>,
@@ -395,11 +408,13 @@ impl HttpMiddleware for Gateway {
     ) -> WasmBoxedFuture<'a, Result<(), http_client::Error>> {
         Box::pin(async move {
             let failed = |why: String| http_client::Error::permanent(why);
-            let key = self.key().await.map_err(failed)?;
-            let (name, value) = self.provider.auth(&key).map_err(failed)?;
-            for (name, value) in &self.provider.headers {
+            let gateway = &self.gateway;
+            let key = gateway.key().await.map_err(failed)?;
+            let (name, value) = auth(self.api, &key).map_err(failed)?;
+            for (name, value) in &gateway.provider.headers {
                 headers.insert(name.clone(), value.clone());
             }
+
             headers.insert(name, value);
             Ok(())
         })
@@ -444,9 +459,71 @@ fn run_key_command(mut sh: Command, command: &str) -> Result<(String, Duration),
     Ok((token, lifetime))
 }
 
-/// What in `providers.toml` could not be used, as notices.
+/// Report rejected Lua entries as notices.
 fn report_problems(providers: Res<CustomProviders>, mut notices: MessageWriter<Notice>) {
     for problem in &providers.problems {
         notices.write(Notice::error(None, problem.clone()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn from_entries_reports_bad_providers_individually() {
+        let entries = CustomProviders::from_entries([
+            json!({"name": "broken"}),
+            json!({
+                "name": "gateway",
+                "api": "openai-chat",
+                "base_url": "https://example.com/v1",
+                "key_env": "GATEWAY_KEY",
+                "models": [{"id": "chat"}]
+            }),
+        ]);
+
+        assert_eq!(entries.providers.len(), 1);
+        assert_eq!(entries.providers[0].models.len(), 1);
+        assert_eq!(entries.problems.len(), 1);
+        assert!(entries.problems[0].starts_with("agent.provider: provider `broken` skipped: "));
+    }
+
+    #[test]
+    fn models_choose_their_wire_over_the_provider_default() {
+        let entries = CustomProviders::from_entries([json!({
+            "name": "mixed",
+            "api": "openai-chat",
+            "base_url": "https://example.com/v1",
+            "key_env": "MIXED_KEY",
+            "models": [
+                {"id": "open/chat"},
+                {"id": "claude", "api": "anthropic"},
+                {"id": "gpt", "api": "openai-responses", "base_url": "https://other.example.com/v1"}
+            ]
+        })]);
+        assert_eq!(entries.problems, [""; 0]);
+
+        let apis: Vec<_> = entries.providers[0]
+            .models
+            .iter()
+            .map(|model| model.api)
+            .collect();
+        assert_eq!(
+            apis,
+            [Api::OpenaiChat, Api::Anthropic, Api::OpenaiResponses]
+        );
+    }
+
+    #[test]
+    fn a_model_without_any_wire_is_named() {
+        let entries = CustomProviders::from_entries([json!({
+            "name": "wireless",
+            "base_url": "https://example.com/v1",
+            "key_env": "WIRELESS_KEY",
+            "models": [{"id": "lost"}]
+        })]);
+        assert!(entries.problems[0].contains("model `lost` has no `api`"));
     }
 }

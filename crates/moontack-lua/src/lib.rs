@@ -1,7 +1,9 @@
 mod host;
+mod options;
 mod vm;
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use bevy_tasks::AsyncComputeTaskPool;
@@ -18,22 +20,91 @@ const PLUGIN_NAME: &str = "moontack-lua";
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const CONFIRMED_BUILTINS: [&str; 4] = ["write", "edit", "shell", "run_lua"];
 const RUN_LUA_DESCRIPTION: &str = "Run Luau in a fresh VM. Use return to give the result. \
-    require(\"name\") loads modules from RIG_HOME/lua. Paths and shell commands start at the project root. \
+    require(\"name\") loads modules from the config directory's lua/. Paths and shell commands start at the project root. \
     Available functions include fs.read(path) -> string, fs.write(path, content) -> nil, \
     sh(command) -> { stdout = string, stderr = string, code = integer or nil }, \
     http.get(url) -> string, json.encode(value) -> string, json.decode(string) -> value.";
 
-#[derive(Default)]
-pub struct LuaPlugin;
+pub struct LuaEnv {
+    pub config_dir: PathBuf,
+    pub project: ProjectRoot,
+    pub processes: Processes,
+}
+
+pub struct LuaSetup {
+    pub settings: String,
+    pub providers: Vec<serde_json::Value>,
+    pub plugin: LuaPlugin,
+}
+
+pub fn load(env: LuaEnv) -> LuaSetup {
+    load_with_timeout(env, CALL_TIMEOUT)
+}
+
+fn load_with_timeout(env: LuaEnv, timeout: Duration) -> LuaSetup {
+    let config = VmConfig {
+        home: env.config_dir,
+        project: env.project,
+        processes: env.processes,
+        timeout,
+    };
+    let started = config
+        .home
+        .join("init.lua")
+        .try_exists()
+        .map_err(|error| error.to_string())
+        .and_then(|exists| exists.then(|| PluginVm::start(config.clone())).transpose());
+    let (vm, registered) = match started {
+        Ok(Some((vm, registered))) => (Some(vm), registered),
+        Ok(None) => (None, vm::Registered::default()),
+        Err(error) => (
+            None,
+            vm::Registered {
+                error: Some(error),
+                ..Default::default()
+            },
+        ),
+    };
+
+    LuaSetup {
+        settings: registered.options.toml,
+        providers: registered.providers,
+        plugin: LuaPlugin {
+            config,
+            vm,
+            defaults: registered.options.defaults,
+            tools: registered.tools,
+            commands: registered.commands,
+            error: registered.error,
+        },
+    }
+}
+
+#[derive(Clone, Resource)]
+pub struct LuaPlugin {
+    config: VmConfig,
+    vm: Option<PluginVm>,
+    defaults: options::Defaults,
+    tools: Vec<ToolSpec>,
+    commands: Vec<CommandSpec>,
+    error: Option<String>,
+}
 
 impl Plugin for LuaPlugin {
     fn build(&self, app: &mut App) {
+        if !app.world().contains_resource::<ProjectRoot>() {
+            app.insert_resource(self.config.project.clone());
+        }
+
+        if !app.world().contains_resource::<Processes>() {
+            app.insert_resource(self.config.processes.clone());
+        }
+
+        options::install(app, self.defaults.clone());
         rig_harness::load::<ApprovalPlugin>(app, "rig-basics", "");
         app.insert_resource(ConfirmedTools(CONFIRMED_BUILTINS.map(str::to_owned).into()))
-            .init_resource::<CallTimeout>()
-            .init_resource::<ProjectRoot>()
-            .init_resource::<Processes>()
-            .add_systems(Startup, load_plugins)
+            .insert_resource(self.clone())
+            .add_systems(Startup, register_plugins)
             .add_systems(AgentPass, confirm_calls.in_set(Stage::Gate))
             .add_observer(show_command_output);
     }
@@ -42,52 +113,32 @@ impl Plugin for LuaPlugin {
 #[derive(Resource)]
 struct ConfirmedTools(HashSet<String>);
 
-#[derive(Resource)]
-struct CallTimeout(Duration);
-
-impl Default for CallTimeout {
-    fn default() -> Self {
-        Self(CALL_TIMEOUT)
-    }
-}
-
 struct CommandOutput {
     agent: Entity,
     result: Result<String, String>,
 }
 
-fn load_plugins(world: &mut World) {
-    let config = VmConfig {
-        home: RigHome::of(world).root().to_path_buf(),
-        project: world.resource::<ProjectRoot>().clone(),
-        processes: world.resource::<Processes>().clone(),
-        timeout: world.resource::<CallTimeout>().0,
-    };
-
-    if let Err(error) = add_run_lua(world, config.clone()) {
+fn register_plugins(world: &mut World) {
+    let plugin = world.remove_resource::<LuaPlugin>().unwrap();
+    if let Err(error) = add_run_lua(world, plugin.config) {
         world.write_message(Notice::error(None, error));
     }
 
-    if !config.home.join("init.lua").exists() {
-        return;
+    if let Some(error) = plugin.error {
+        world.write_message(Notice::error(None, format!("init.lua failed: {error}")));
     }
 
-    let (vm, registered) = match PluginVm::start(config) {
-        Ok(started) => started,
-        Err(error) => {
-            world.write_message(Notice::error(None, format!("init.lua failed: {error}")));
-
-            return;
-        }
+    let Some(vm) = plugin.vm else {
+        return;
     };
 
-    for tool in registered.tools {
+    for tool in plugin.tools {
         if let Err(error) = add_tool(world, &vm, tool) {
             world.write_message(Notice::error(None, error));
         }
     }
 
-    for command in registered.commands {
+    for command in plugin.commands {
         if let Err(error) = add_command(world, &vm, command) {
             world.write_message(Notice::error(None, error));
         }

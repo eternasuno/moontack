@@ -1,0 +1,16 @@
+[package]
+name = "moontack"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+custom-provider.workspace = true
+libc = "0.2"
+moontack-lua.workspace = true
+rig-basics = { workspace = true, features = ["tui"] }
+rig-harness.workspace = true
+rig-tui.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

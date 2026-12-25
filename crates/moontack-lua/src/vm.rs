@@ -5,11 +5,11 @@ use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use mlua::{Function, Lua, LuaSerdeExt, Table, Value, VmState};
+use mlua::{Function, Lua, Table, Value, VmState};
 
 use rig_harness::prelude::{Processes, ProjectRoot};
 
-use crate::host;
+use crate::{host, options::Options};
 
 #[derive(Clone)]
 pub struct VmConfig {
@@ -47,6 +47,7 @@ impl VmConfig {
     }
 }
 
+#[derive(Clone)]
 pub struct ToolSpec {
     pub name: String,
     pub description: String,
@@ -54,6 +55,7 @@ pub struct ToolSpec {
     pub confirm: bool,
 }
 
+#[derive(Clone)]
 pub struct CommandSpec {
     pub name: String,
     pub help: String,
@@ -61,6 +63,9 @@ pub struct CommandSpec {
 
 #[derive(Default)]
 pub struct Registered {
+    pub error: Option<String>,
+    pub providers: Vec<serde_json::Value>,
+    pub options: Options,
     pub tools: Vec<ToolSpec>,
     pub commands: Vec<CommandSpec>,
 }
@@ -190,15 +195,46 @@ fn load(lua: &Lua, root: &Path) -> mlua::Result<Registry> {
             register_command(&commands, name, help, run)
         })?,
     )?;
+    let providers = Rc::clone(&registry);
+    agent.set(
+        "provider",
+        lua.create_function(move |lua, spec: Table| {
+            let entry = host::to_json(lua, Value::Table(spec))?;
+            let mut registry = providers.borrow_mut();
+            let registry = registry.as_mut().ok_or_else(registration_closed)?;
+            if !entry["name"].is_string() {
+                return Err(mlua::Error::runtime(
+                    "agent.provider requires a string name",
+                ));
+            }
+
+            registry.registered.providers.push(entry);
+
+            Ok(())
+        })?,
+    )?;
+    let options = Rc::clone(&registry);
+    agent.set(
+        "config",
+        lua.create_function(move |lua, table: Table| {
+            let value = host::to_json(lua, Value::Table(table))?;
+            let mut registry = options.borrow_mut();
+            let registry = registry.as_mut().ok_or_else(registration_closed)?;
+            registry.registered.options.configure(value)
+        })?,
+    )?;
     lua.globals().set("agent", agent)?;
 
     let init = root.join("init.lua");
     let source = std::fs::read_to_string(&init)?;
-    lua.load(source)
+    let result = lua
+        .load(source)
         .set_name(format!("@{}", init.display()))
-        .exec()?;
+        .exec();
+    let mut registry = registry.take().ok_or_else(registration_closed)?;
+    registry.registered.error = result.err().map(|error| error.to_string());
 
-    registry.take().ok_or_else(registration_closed)
+    Ok(registry)
 }
 
 fn register_tool(lua: &Lua, registry: &SharedRegistry, spec: &Table) -> mlua::Result<()> {
@@ -206,7 +242,7 @@ fn register_tool(lua: &Lua, registry: &SharedRegistry, spec: &Table) -> mlua::Re
     let run: Function = spec.get("run")?;
     let parameters = match spec.get::<Value>("parameters")? {
         Value::Nil => serde_json::json!({ "type": "object", "properties": {} }),
-        parameters => lua.from_value(parameters)?,
+        parameters => host::to_json(lua, parameters)?,
     };
 
     let tool = ToolSpec {
@@ -261,7 +297,7 @@ fn register_command(
 }
 
 fn registration_closed() -> mlua::Error {
-    mlua::Error::runtime("tools and commands can only be registered while init.lua loads")
+    mlua::Error::runtime("agent functions can only be called while init.lua loads")
 }
 
 fn require(lua: &Lua, modules: &Path, loaded: &Table, name: &str) -> mlua::Result<Value> {
