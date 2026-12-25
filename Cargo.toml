@@ -1,0 +1,14 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+exclude = [".lab"]
+
+[workspace.dependencies]
+rig-basics = { path = ".lab/rig/plugins/rig-basics", default-features = false }
+rig-harness = { path = ".lab/rig/crates/rig-harness" }
+rig-harness-test-support = { path = ".lab/rig/test-support/rig-harness-test-support", default-features = false }
+rig-http = { path = ".lab/rig/crates/rig-http" }
+rig-reqwest = { path = ".lab/rig/crates/rig-reqwest" }
+bevy_ecs = { version = "0.20", default-features = false }
+bevy_tasks = { version = "0.20", default-features = false }
+serde_json = "1"

@@ -1,0 +1,17 @@
+[package]
+name = "moontack-lua"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+rig-basics = { workspace = true }
+rig-harness = { workspace = true }
+bevy_ecs = { workspace = true }
+bevy_tasks = { workspace = true }
+mlua = { version = "0.12.3", features = ["luau", "serde"] }
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls", "charset", "http2", "system-proxy"] }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+rig-harness-test-support = { workspace = true }

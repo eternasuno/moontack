@@ -1,0 +1,332 @@
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use mlua::{Function, Lua, LuaSerdeExt, Table, Value, VmState};
+
+use rig_harness::prelude::{Processes, ProjectRoot};
+
+use crate::host;
+
+#[derive(Clone)]
+pub struct VmConfig {
+    pub home: PathBuf,
+    pub project: ProjectRoot,
+    pub processes: Processes,
+    pub timeout: Duration,
+}
+
+impl VmConfig {
+    fn create(&self) -> mlua::Result<(Lua, Deadline)> {
+        let lua = Lua::new();
+        let deadline = Rc::new(Cell::new(Instant::now() + self.timeout));
+        stop_at_deadline(&lua, deadline.clone(), self.timeout);
+        host::install(
+            &lua,
+            self.project.clone(),
+            self.processes.clone(),
+            deadline.clone(),
+        )?;
+        let modules = self.home.join("lua");
+        let loaded = lua.create_table()?;
+        lua.globals().set(
+            "require",
+            lua.create_function(move |lua, name: String| require(lua, &modules, &loaded, &name))?,
+        )?;
+
+        Ok((lua, deadline))
+    }
+
+    pub fn run(&self, code: &str) -> mlua::Result<String> {
+        let (lua, _) = self.create()?;
+
+        result_text(&lua, lua.load(code).call(())?)
+    }
+}
+
+pub struct ToolSpec {
+    pub name: String,
+    pub description: String,
+    pub parameters: serde_json::Value,
+    pub confirm: bool,
+}
+
+pub struct CommandSpec {
+    pub name: String,
+    pub help: String,
+}
+
+#[derive(Default)]
+pub struct Registered {
+    pub tools: Vec<ToolSpec>,
+    pub commands: Vec<CommandSpec>,
+}
+
+#[derive(Default)]
+struct Registry {
+    registered: Registered,
+    tool_callbacks: HashMap<String, Function>,
+    command_callbacks: HashMap<String, Function>,
+}
+
+type SharedRegistry = Rc<RefCell<Option<Registry>>>;
+
+pub type Deadline = Rc<Cell<Instant>>;
+
+type Reply = Result<String, String>;
+
+struct Job {
+    call: Call,
+    reply: mpsc::Sender<Reply>,
+}
+
+enum Call {
+    Tool {
+        name: String,
+        arguments: serde_json::Value,
+    },
+    Command {
+        name: String,
+        text: String,
+    },
+}
+
+#[derive(Clone)]
+pub struct PluginVm {
+    jobs: mpsc::Sender<Job>,
+}
+
+impl PluginVm {
+    pub fn start(config: VmConfig) -> Result<(Self, Registered), String> {
+        let (jobs, received_jobs) = mpsc::channel();
+        let (ready, loaded) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("moontack-lua".to_owned())
+            .spawn(move || run_vm(&config, &ready, &received_jobs))
+            .map_err(|error| error.to_string())?;
+        let registered = loaded
+            .recv()
+            .map_err(|_| "the Lua thread stopped while loading".to_owned())??;
+
+        Ok((Self { jobs }, registered))
+    }
+
+    pub fn call_tool(&self, name: String, arguments: serde_json::Value) -> Reply {
+        self.call(Call::Tool { name, arguments })
+    }
+
+    pub fn run_command(&self, name: String, text: String) -> Reply {
+        self.call(Call::Command { name, text })
+    }
+
+    fn call(&self, call: Call) -> Reply {
+        let stopped = || "the Lua thread stopped".to_owned();
+        let (reply, answer) = mpsc::channel();
+        self.jobs.send(Job { call, reply }).map_err(|_| stopped())?;
+
+        answer.recv().map_err(|_| stopped())?
+    }
+}
+
+fn run_vm(
+    config: &VmConfig,
+    ready: &mpsc::Sender<Result<Registered, String>>,
+    jobs: &mpsc::Receiver<Job>,
+) {
+    let loaded = config.create().and_then(|(lua, deadline)| {
+        let registry = load(&lua, &config.home)?;
+        Ok((lua, deadline, registry))
+    });
+    let (lua, deadline, mut registry) = match loaded {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            ready.send(Err(error.to_string())).ok();
+
+            return;
+        }
+    };
+
+    if ready
+        .send(Ok(std::mem::take(&mut registry.registered)))
+        .is_err()
+    {
+        return;
+    }
+
+    for Job { call, reply } in jobs {
+        deadline.set(Instant::now() + config.timeout);
+        let result = run_call(&lua, &registry, call).map_err(|error| error.to_string());
+        reply.send(result).ok();
+    }
+}
+
+fn stop_at_deadline(lua: &Lua, deadline: Deadline, timeout: Duration) {
+    lua.set_interrupt(move |_| {
+        if Instant::now() >= deadline.get() {
+            return Err(mlua::Error::runtime(format!(
+                "Lua ran past its {timeout:?} timeout and was stopped"
+            )));
+        }
+
+        Ok(VmState::Continue)
+    });
+}
+
+fn load(lua: &Lua, root: &Path) -> mlua::Result<Registry> {
+    let registry: SharedRegistry = Rc::new(RefCell::new(Some(Registry::default())));
+    let agent = lua.create_table()?;
+    let tools = Rc::clone(&registry);
+    agent.set(
+        "tool",
+        lua.create_function(move |lua, spec: Table| register_tool(lua, &tools, &spec))?,
+    )?;
+    let commands = Rc::clone(&registry);
+    agent.set(
+        "command",
+        lua.create_function(move |_, (name, help, run): (String, String, Function)| {
+            register_command(&commands, name, help, run)
+        })?,
+    )?;
+    lua.globals().set("agent", agent)?;
+
+    let init = root.join("init.lua");
+    let source = std::fs::read_to_string(&init)?;
+    lua.load(source)
+        .set_name(format!("@{}", init.display()))
+        .exec()?;
+
+    registry.take().ok_or_else(registration_closed)
+}
+
+fn register_tool(lua: &Lua, registry: &SharedRegistry, spec: &Table) -> mlua::Result<()> {
+    let name: String = spec.get("name")?;
+    let run: Function = spec.get("run")?;
+    let parameters = match spec.get::<Value>("parameters")? {
+        Value::Nil => serde_json::json!({ "type": "object", "properties": {} }),
+        parameters => lua.from_value(parameters)?,
+    };
+
+    let tool = ToolSpec {
+        name: name.clone(),
+        description: spec.get("description")?,
+        parameters,
+        confirm: spec.get::<Option<bool>>("confirm")?.unwrap_or(false),
+    };
+    let mut registry = registry.borrow_mut();
+    let registry = registry.as_mut().ok_or_else(registration_closed)?;
+
+    if registry.tool_callbacks.contains_key(&name) {
+        return Err(mlua::Error::runtime(format!(
+            "tool `{name}` is already registered"
+        )));
+    }
+
+    registry.tool_callbacks.insert(name, run);
+    registry.registered.tools.push(tool);
+
+    Ok(())
+}
+
+fn register_command(
+    registry: &SharedRegistry,
+    name: String,
+    help: String,
+    run: Function,
+) -> mlua::Result<()> {
+    if name.is_empty() || name.contains(char::is_whitespace) || name.starts_with('/') {
+        return Err(mlua::Error::runtime(format!(
+            "`{name}` is not a valid command name"
+        )));
+    }
+
+    let mut registry = registry.borrow_mut();
+    let registry = registry.as_mut().ok_or_else(registration_closed)?;
+
+    if registry.command_callbacks.contains_key(&name) {
+        return Err(mlua::Error::runtime(format!(
+            "command `{name}` is already registered"
+        )));
+    }
+
+    registry.command_callbacks.insert(name.clone(), run);
+    registry
+        .registered
+        .commands
+        .push(CommandSpec { name, help });
+
+    Ok(())
+}
+
+fn registration_closed() -> mlua::Error {
+    mlua::Error::runtime("tools and commands can only be registered while init.lua loads")
+}
+
+fn require(lua: &Lua, modules: &Path, loaded: &Table, name: &str) -> mlua::Result<Value> {
+    let cached: Value = loaded.get(name)?;
+
+    if !cached.is_nil() {
+        return Ok(cached);
+    }
+
+    let valid = name.split('.').all(|part| {
+        !part.is_empty()
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    });
+
+    if !valid {
+        return Err(mlua::Error::runtime(format!(
+            "`{name}` is not a valid module name"
+        )));
+    }
+
+    let path = modules.join(name.replace('.', "/")).with_extension("lua");
+    let source = std::fs::read_to_string(&path)
+        .map_err(|error| mlua::Error::runtime(format!("{}: {error}", path.display())))?;
+    let module: Value = lua
+        .load(source)
+        .set_name(format!("@{}", path.display()))
+        .call(())?;
+    let module = if module.is_nil() {
+        Value::Boolean(true)
+    } else {
+        module
+    };
+
+    loaded.set(name, &module)?;
+
+    Ok(module)
+}
+
+fn run_call(lua: &Lua, registry: &Registry, call: Call) -> mlua::Result<String> {
+    let result: Value = match call {
+        Call::Tool { name, arguments } => {
+            let run = callback(&registry.tool_callbacks, &name)?;
+            run.call(host::from_json(lua, &arguments)?)?
+        }
+        Call::Command { name, text } => callback(&registry.command_callbacks, &name)?.call(text)?,
+    };
+
+    result_text(lua, result)
+}
+
+fn result_text(lua: &Lua, result: Value) -> mlua::Result<String> {
+    match result {
+        Value::Nil => Ok(String::new()),
+        Value::String(text) => Ok(text.to_string_lossy()),
+        value => host::encode(lua, value),
+    }
+}
+
+fn callback<'a>(
+    callbacks: &'a HashMap<String, Function>,
+    name: &str,
+) -> mlua::Result<&'a Function> {
+    callbacks
+        .get(name)
+        .ok_or_else(|| mlua::Error::runtime(format!("`{name}` is not registered")))
+}
