@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 custom-provider.workspace = true
+http = "1"
 libc = "0.2"
 moontack-lua.workspace = true
 rig-basics = { workspace = true, features = ["tui"] }

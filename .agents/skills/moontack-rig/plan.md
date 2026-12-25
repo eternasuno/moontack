@@ -89,7 +89,6 @@ agent.provider({
   name = "lab",
   base_url = "https://gateway.example.com/v1",
   api = "openai-chat",
-  key_command = "cat ~/.secrets/lab-key",
   headers = { ["User-Agent"] = "moontack" },
   models = {
     { id = "<model>", context_window = 200000, max_output = 8000 },
@@ -108,7 +107,7 @@ require("rss").setup()
 | 函数 | 行为 |
 | --- | --- |
 | `agent.config(options)` | `model`（`default`、`effort`、`cache`）和 `system_prompt` 由 Moontack 处理；其余键对应 rig 的同名设置表，如 `status`、`compaction`。多次调用时，后面的值按键覆盖前面的 |
-| `agent.provider(spec)` | 添加一组模型。provider 提供名称、共用的密钥（`key_env` 或 `key_command`）和 `headers`；`api` 和 `base_url` 可以写在每个模型上，provider 上的值只是默认值。`api` 可选 `openai-chat`、`openai-responses`、`anthropic`。只能使用 `models` 里列出的模型 |
+| `agent.provider(spec)` | 添加一组模型。provider 提供名称、共用的密钥和 `headers`。密钥默认用 `moontack auth login <名称>` 保存的，也可以改用 `key_env` 或 `key_command`；`api` 和 `base_url` 可以写在每个模型上，provider 上的值只是默认值。`api` 可选 `openai-chat`、`openai-responses`、`anthropic`。只能使用 `models` 里列出的模型 |
 | `agent.tool(spec)`、`agent.command(name, help, run)` | 注册工具和斜杠命令 |
 | `fs.read(path)`、`fs.write(path, content)` | 相对路径从项目目录算；不创建上级目录 |
 | `sh(command)` | 返回 `{ stdout, stderr, code }`；非零退出不报错，超时会结束整个进程组 |
@@ -138,7 +137,7 @@ cargo run -p moontack
 cargo run -p moontack -- -p "/rss"
 ```
 
-先把上面的 `init.lua` 和 `lua/rss.lua` 示例放进 `.lab/config/`，换成实际的接口和模型。API key 放在项目目录之外，文件权限设为 600。
+先把上面的 `init.lua` 和 `lua/rss.lua` 示例放进 `.lab/config/`，换成实际的接口和模型，再运行 `cargo run -p moontack -- auth login lab` 保存密钥。
 
 ## 试验结果
 
@@ -214,7 +213,8 @@ cargo run -p moontack -- -p "/rss"
 - **用户级 `AGENTS.md` 在数据目录**：rig 从自己的主目录读取它。用户级指令建议写在 `system_prompt` 里，项目里的 `AGENTS.md` 不受影响。
 - **自定义接口不支持推理强度**：`effort` 对 `agent.provider` 添加的模型不生效，启动时会提示已恢复默认；rig 没有为自定义接口提供参数映射。对内置接口的模型有效。
 - **Command Code 的部分套餐暂不可用**：从 2026-12-23 起，GOAT、Pro、Max 套餐的请求缺少会话 ID 会返回 400，而 Moontack 还不发送它。
-- **密钥可被读取**：`read` 不需要确认，也没有启用脱敏。密钥放在项目外只能减少误读，不能阻止 agent 读取。
+- **密钥可被读取**：`auth login` 把密钥明文存在数据目录的 `auth/keys/<名称>.json`，权限 600，格式与 rig 的 `/login` 相同。`read` 不需要确认，也没有启用脱敏，所以不能阻止 agent 读取。
+- **界面里的 `/login` 不认自定义接口**：自定义接口用 `moontack auth login`；`/logout` 对两者都有效。
 - **`ApprovalPlugin` 只负责询问**：调用必须先带上 `NeedsApproval`，由 `LuaPlugin` 在 `Stage::Gate` 标记。
 - **无界面运行默认没人能确认**：`-p` 里需要确认的调用会被拒绝，除非传入 `--answer=allow`。
 - **兼容接口**：rig 自带的 OpenAI 连接默认走 Responses，选择模型时拒绝目录外的名称，所以需要 `custom-provider`。试验所用的接口没有自动附带 `User-Agent`，有的网关会因此返回 403。

@@ -34,6 +34,7 @@ pub struct LuaEnv {
 pub struct LuaSetup {
     pub settings: String,
     pub providers: Vec<serde_json::Value>,
+    pub error: Option<String>,
     pub plugin: LuaPlugin,
 }
 
@@ -69,6 +70,7 @@ fn load_with_timeout(env: LuaEnv, timeout: Duration) -> LuaSetup {
     LuaSetup {
         settings: registered.options.toml,
         providers: registered.providers,
+        error: registered.error.clone(),
         plugin: LuaPlugin {
             config,
             vm,

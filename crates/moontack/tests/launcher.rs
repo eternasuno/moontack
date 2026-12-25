@@ -59,6 +59,145 @@ fn one_provider_routes_models_over_three_wires() {
 }
 
 #[test]
+fn saved_key_reaches_both_custom_wires_until_logout() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let project = Project::new();
+    project.use_saved_key();
+    let missing = || {
+        let output = project.run("project", &["-p", "hi"]);
+        assert!(!output.status.success(), "{output:?}");
+        assert!(
+            output.stderr.contains("moontack auth login lab"),
+            "{output:?}"
+        );
+    };
+    missing();
+    let login = project.pipe("project", &["auth", "login", "lab"], b"  saved-token\n");
+    assert!(login.status.success(), "{login:?}");
+    assert!(login.stdout.contains("auth/keys/lab.json"));
+    assert!(!login.stdout.contains("saved-token"));
+    assert!(!login.stderr.contains("saved-token"));
+    let file = project.root.join("data/auth/keys/lab.json");
+    assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    for (model, answer, header, value) in [
+        ("lab/mock", "MOCK-OK", "authorization", "Bearer saved-token"),
+        ("lab/claude/x", "CLAUDE-OK", "x-api-key", "saved-token"),
+    ] {
+        project
+            .run("project", &["-m", model, "-p", "hi"])
+            .answer(answer);
+        let request = project.request();
+        assert_eq!(request.headers[header], value);
+        assert_eq!(request.headers["user-agent"], "moontack-test");
+    }
+
+    assert!(
+        project
+            .run("project", &["auth", "logout", "lab"])
+            .status
+            .success()
+    );
+    assert!(!file.exists());
+    missing();
+}
+
+#[test]
+fn terminal_login_hides_the_key_and_restores_echo() {
+    let project = Project::new();
+    project.use_saved_key();
+    let file = project.root.join("data/auth/keys/lab.json");
+    let (status, output) = Terminal::login(&project, b"cancelled\x03");
+    assert_eq!(status.code(), Some(130));
+    assert!(!output.contains("cancelled"));
+    assert!(!file.exists());
+    let status = Terminal::terminated_login(&project);
+    assert_eq!(status.signal(), Some(libc::SIGTERM));
+    assert!(!file.exists());
+    let (status, output) = Terminal::login(&project, b"typed-token\r");
+    assert!(status.success(), "{output}");
+    assert!(!output.contains("typed-token"));
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+    assert_eq!(saved, serde_json::json!({"key":"typed-token"}));
+    assert!(!project.root.join("data/run").exists());
+    assert!(!project.root.join("data/sessions").exists());
+}
+
+#[test]
+fn key_changes_apply_to_an_open_terminal() {
+    let project = Project::new();
+    project.use_saved_key();
+    let login = |key: &[u8]| {
+        let login = project.pipe("project", &["auth", "login", "lab"], key);
+        assert!(login.status.success(), "{login:?}");
+    };
+    login(b"first");
+    let session = project.saved_session();
+    assert_eq!(project.request().headers["authorization"], "Bearer first");
+    let mut terminal = Terminal::resume(&project, &session);
+    login(b"second");
+    terminal.submit("hello again");
+    terminal.wait_for("MOCK-OK");
+    assert_eq!(project.request().headers["authorization"], "Bearer second");
+    let logout = project.run("project", &["auth", "logout", "lab"]);
+    assert!(logout.status.success(), "{logout:?}");
+    terminal.submit("and again");
+    terminal.wait_for("auth login lab");
+}
+
+#[test]
+fn login_reports_a_broken_init_file() {
+    let project = Project::new();
+    fs::write(project.root.join("conf/init.lua"), "agent.provider(").unwrap();
+    let output = project.pipe("project", &["auth", "login", "lab"], b"secret");
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stderr.contains("init.lua failed"), "{output:?}");
+}
+
+#[test]
+fn invalid_logins_save_nothing() {
+    let project = Project::new();
+    for (name, hint) in [
+        ("unknown-provider", "lab"),
+        ("../lab", "invalid"),
+        ("..", "invalid"),
+        ("lab", "key_env"),
+        ("chatgpt", "/login chatgpt"),
+    ] {
+        let output = project.pipe("project", &["auth", "login", name], b"secret");
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(output.stderr.contains(hint), "{output:?}");
+    }
+
+    project.use_saved_key();
+    for input in [" \n", "secret\nsecond", "secret\0"] {
+        let output = project.pipe("project", &["auth", "login", "lab"], input.as_bytes());
+        assert_eq!(output.status.code(), Some(2));
+        assert!(!output.stderr.contains("secret"));
+        assert!(!output.stdout.contains("secret"));
+    }
+
+    assert!(!project.root.join("data/auth").exists());
+}
+
+#[test]
+fn logout_does_not_require_a_current_declaration() {
+    let project = Project::new();
+    project.use_saved_key();
+    for name in ["lab", "openai"] {
+        let login = project.pipe("project", &["auth", "login", name], b"token");
+        assert!(login.status.success(), "{login:?}");
+    }
+
+    fs::remove_file(project.root.join("conf/init.lua")).unwrap();
+    for name in ["lab", "openai"] {
+        let args = ["auth", "logout", name];
+        assert!(project.run("project", &args).status.success());
+        assert_eq!(project.run("project", &args).status.code(), Some(1));
+    }
+}
+
+#[test]
 fn model_flag_overrides_lua_default() {
     let project = Project::new();
     project

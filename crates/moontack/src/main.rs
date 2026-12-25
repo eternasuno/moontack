@@ -1,4 +1,5 @@
 mod agent;
+mod auth;
 mod launcher;
 mod paths;
 mod session;

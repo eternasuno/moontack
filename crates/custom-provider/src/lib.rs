@@ -2,21 +2,26 @@
 //! Entries from Lua's `agent.provider` register catalog models as `<name>/<model>`.
 
 use std::collections::BTreeMap;
+use std::error::Error;
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use http::{HeaderMap, HeaderName, HeaderValue};
+use rig_harness::harness_protocol::Home;
 use rig_harness::prelude::*;
 use rig_harness::rig_core::catalog::{
     Catalog, ModelFacts, ModelSpec, Pricing, Provide, ReasoningSupport, Transport,
 };
 use rig_harness::rig_core::http_client::{self, Exchange, HttpMiddleware};
 use rig_harness::rig_core::providers::anthropic::wire::{AnthropicConfig, compatible};
+use rig_harness::rig_core::providers::auth::{FileTokenStore, TokenStore};
 use rig_harness::rig_core::providers::openai::wire::{Auth, Dialect, OpenAIConfig, Route};
 use rig_harness::rig_core::providers::registry::{ConnectError, ProviderConfig, ProviderId};
 use rig_harness::rig_core::serve::ErasedHandler;
 use rig_harness::rig_core::wasm_compat::WasmBoxedFuture;
+use rig_harness::services::RigHome;
 use serde::Deserialize;
 
 /// How long a token a `key_command` printed is used when it says nothing
@@ -46,6 +51,7 @@ impl Plugin for CustomProviderPlugin {
             .get_resource::<CustomProviders>()
             .map(|providers| providers.providers.clone())
             .unwrap_or_default();
+        let keys = SavedKeys::at(&RigHome::of(world));
         let mut models = world.get_resource_or_init::<Models>();
         for provider in providers {
             for model in &provider.models {
@@ -54,6 +60,7 @@ impl Plugin for CustomProviderPlugin {
 
             let gateway = Gateway {
                 provider: Arc::clone(&provider),
+                keys: keys.clone(),
                 processes: processes.clone(),
                 runtime: runtime.clone(),
             };
@@ -92,6 +99,7 @@ pub struct ProviderModel {
 
 /// Where a provider's key comes from.
 enum KeySource {
+    Saved,
     /// An environment variable.
     Env(String),
     /// A command's output, kept until it expires.
@@ -181,16 +189,22 @@ impl CustomProviders {
 impl Provider {
     fn new(entry: ProviderEntry) -> Result<Self, String> {
         let id = ProviderId::declare(&entry.name).map_err(|why| why.to_string())?;
-        if !id.is_declared() {
+        // Key files are named after providers, and macOS ignores case in file names.
+        let lowercase = ProviderId::catalog(&entry.name.to_ascii_lowercase());
+        if !id.is_declared() || lowercase.is_some_and(|known| !known.is_declared()) {
             return Err("the name is a built-in provider's".to_owned());
         }
+
         let key = match (entry.key_env, entry.key_command) {
+            (None, None) => KeySource::Saved,
             (Some(env), None) => KeySource::Env(env),
             (None, Some(command)) => KeySource::Command {
                 command,
                 cached: Mutex::new(None),
             },
-            _ => return Err("it needs one of `key_env` and `key_command`".to_owned()),
+            (Some(_), Some(_)) => {
+                return Err("cannot set both `key_env` and `key_command`".to_owned());
+            }
         };
         let mut headers = HeaderMap::new();
         for (name, value) in entry.headers {
@@ -199,6 +213,7 @@ impl Provider {
                 HeaderValue::from_str(&value).map_err(|why| format!("header `{name}`: {why}"))?;
             headers.insert(name, value);
         }
+
         let models = entry
             .models
             .into_iter()
@@ -225,6 +240,14 @@ impl Provider {
             headers,
             models,
         })
+    }
+
+    pub fn key_setting(&self) -> Option<&'static str> {
+        match self.key {
+            KeySource::Saved => None,
+            KeySource::Env(_) => Some("key_env"),
+            KeySource::Command { .. } => Some("key_command"),
+        }
     }
 
     /// The token a `key_command` printed, if it has not expired.
@@ -304,10 +327,64 @@ fn model_spec(id: ProviderId, model: ModelEntry) -> ModelSpec {
     spec
 }
 
+/// Shares the record format and directory used by rig's `/login`.
+#[derive(Clone)]
+pub struct SavedKeys(FileTokenStore);
+
+#[derive(Deserialize, serde::Serialize)]
+struct Saved {
+    key: String,
+}
+
+impl SavedKeys {
+    pub fn at(home: &Home) -> Self {
+        Self(FileTokenStore::new(home.auth().join("keys")))
+    }
+
+    fn load(&self, provider: ProviderId) -> Result<String, ConnectError> {
+        let name = provider.vendor();
+        let path = self.0.path(name);
+        let record = bevy_tasks::block_on(self.0.load(name)).map_err(|why| {
+            ConnectError::Provider(format!(
+                "cannot read {}: {}",
+                path.display(),
+                why.into_inner()
+            ))
+        })?;
+        let Some(record) = record else {
+            return Err(ConnectError::Provider(format!(
+                "no key for `{name}`: run `moontack auth login {name}`"
+            )));
+        };
+
+        // Serde's error can quote the secret.
+        let saved: Saved = serde_json::from_str(&record)
+            .map_err(|_| ConnectError::Provider(format!("invalid key file {}", path.display())))?;
+        Ok(saved.key)
+    }
+
+    pub fn save(&self, provider: ProviderId, key: String) -> Result<PathBuf, Box<dyn Error>> {
+        let name = provider.vendor();
+        let record = serde_json::to_string(&Saved { key })?;
+        bevy_tasks::block_on(self.0.save(name, &record))
+            .map_err(|why| why.into_inner() as Box<dyn Error>)?;
+        Ok(self.0.path(name))
+    }
+
+    pub fn remove(&self, provider: ProviderId) -> Result<bool, Box<dyn Error>> {
+        let name = provider.vendor();
+        let had = self.0.path(name).is_file();
+        bevy_tasks::block_on(self.0.delete(name))
+            .map_err(|why| why.into_inner() as Box<dyn Error>)?;
+        Ok(had)
+    }
+}
+
 /// How a configured provider's models are reached.
 #[derive(Clone)]
 struct Gateway {
     provider: Arc<Provider>,
+    keys: SavedKeys,
     /// How `key_command` starts.
     processes: Processes,
     /// Where `key_command` runs, off the request's future.
@@ -331,6 +408,10 @@ impl Provide for Gateway {
         catalog: &Catalog,
         transport: &Transport,
     ) -> Result<ErasedHandler, ConnectError> {
+        if matches!(self.provider.key, KeySource::Saved) {
+            self.keys.load(self.provider.id)?;
+        }
+
         if let KeySource::Env(name) = &self.provider.key
             && env_key(name).is_none()
         {
@@ -366,10 +447,15 @@ impl Provide for Gateway {
 }
 
 impl Gateway {
-    /// The key: the variable's value, or the command's token, run again
-    /// once the last one expired. A failed command says its stderr.
+    /// Read the current key on each request. Only command tokens are cached.
     async fn key(&self) -> Result<String, String> {
         let command = match &self.provider.key {
+            KeySource::Saved => {
+                return self
+                    .keys
+                    .load(self.provider.id)
+                    .map_err(|why| why.to_string());
+            }
             KeySource::Env(name) => {
                 return env_key(name).ok_or_else(|| format!("no key: set `{name}`"));
             }
@@ -378,6 +464,7 @@ impl Gateway {
         if let Some(token) = self.provider.cached() {
             return Ok(token);
         }
+
         let mut sh = self.processes.launcher().command("sh");
         sh.args(["-c", command]);
         let run = {
@@ -396,6 +483,7 @@ impl Gateway {
             *cached.lock().unwrap_or_else(PoisonError::into_inner) =
                 Some((token.clone(), Instant::now() + lifetime));
         }
+
         Ok(token)
     }
 }
@@ -474,7 +562,7 @@ mod tests {
     #[test]
     fn from_entries_reports_bad_providers_individually() {
         let entries = CustomProviders::from_entries([
-            json!({"name": "broken"}),
+            json!({"name": "broken", "key_env": "KEY", "key_command": "cmd"}),
             json!({
                 "name": "gateway",
                 "api": "openai-chat",
@@ -488,6 +576,29 @@ mod tests {
         assert_eq!(entries.providers[0].models.len(), 1);
         assert_eq!(entries.problems.len(), 1);
         assert!(entries.problems[0].starts_with("agent.provider: provider `broken` skipped: "));
+        assert!(entries.problems[0].contains("both `key_env` and `key_command`"));
+    }
+
+    #[test]
+    fn a_built_in_name_in_other_case_is_refused() {
+        let entries =
+            CustomProviders::from_entries([json!({"name": "OpenAI"}), json!({"name": "openai"})]);
+        assert!(entries.providers.is_empty());
+        assert_eq!(entries.problems.len(), 2);
+    }
+
+    #[test]
+    fn corrupt_saved_key_does_not_quote_the_record() {
+        let root =
+            std::env::temp_dir().join(format!("moontack-corrupt-key-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let keys = SavedKeys::at(&Home::at(&root));
+        let id = ProviderId::declare("lab").unwrap();
+        bevy_tasks::block_on(keys.0.save(id.vendor(), r#""secret-content""#)).unwrap();
+        let why = keys.load(id).unwrap_err().to_string();
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(why.contains("lab.json"));
+        assert!(!why.contains("secret-content"));
     }
 
     #[test]

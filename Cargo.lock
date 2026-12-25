@@ -957,6 +957,7 @@ name = "custom-provider"
 version = "0.0.0"
 dependencies = [
  "bevy_ecs",
+ "bevy_tasks",
  "http",
  "rig-harness",
  "rig-http",
@@ -2216,6 +2217,7 @@ name = "moontack"
 version = "0.0.0"
 dependencies = [
  "custom-provider",
+ "http",
  "libc",
  "moontack-lua",
  "rig-basics",

@@ -37,6 +37,7 @@ pub fn run() -> Result<ExitCode, Box<dyn Error>> {
     launch.carry = Carry::default();
     let home = launch.home();
     match launch.args.first().and_then(|arg| arg.to_str()) {
+        Some("auth") => return crate::auth::run(&home, config, &launch.args[1..]),
         Some("--version") => {
             println!("moontack {VERSION} (rig 0.48.0-rc.3 ba13f96)");
 
@@ -46,6 +47,8 @@ pub fn run() -> Result<ExitCode, Box<dyn Error>> {
             println!(
                 "Usage: moontack [options] [-p [prompt…]]
        moontack replay <session-id> [--at N] [--json]
+       moontack auth login <provider>
+       moontack auth logout <provider>
 
   -r, --resume <id|name>    Resume a saved session
   -m, --model vendor/model  Choose a model for this run

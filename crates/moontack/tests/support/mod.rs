@@ -183,6 +183,15 @@ impl Project {
         project
     }
 
+    pub fn use_saved_key(&self) {
+        let init = INIT.replace("key_env = \"LAB_KEY\",", "");
+        fs::write(
+            self.root.join("conf/init.lua"),
+            init.replace("ADDRESS", &self.address.to_string()),
+        )
+        .unwrap();
+    }
+
     pub fn request(&self) -> Request {
         self.requests.try_recv().expect("missing model request")
     }
@@ -203,17 +212,29 @@ impl Project {
     }
 
     pub fn run(&self, dir: &str, args: &[&str]) -> Output {
+        self.pipe(dir, args, b"")
+    }
+
+    pub fn pipe(&self, dir: &str, args: &[&str], input: &[u8]) -> Output {
         let stdout = self.root.join("stdout");
         let stderr = self.root.join("stderr");
         let mut launcher = Launcher(
             self.command(dir, args)
                 .process_group(0)
-                .stdin(Stdio::null())
+                .stdin(if input.is_empty() {
+                    Stdio::null()
+                } else {
+                    Stdio::piped()
+                })
                 .stdout(File::create(&stdout).unwrap())
                 .stderr(File::create(&stderr).unwrap())
                 .spawn()
                 .unwrap(),
         );
+        if let Some(mut stdin) = launcher.0.stdin.take() {
+            stdin.write_all(input).unwrap();
+        }
+
         let deadline = Instant::now() + TIMEOUT;
         let status = loop {
             if let Some(status) = launcher.0.try_wait().unwrap() {
@@ -300,14 +321,51 @@ impl Drop for Launcher {
 }
 
 pub struct Terminal {
-    launcher: Launcher,
+    // Dropped before the launcher: on macOS its exit waits for unread output.
     master: File,
+    launcher: Launcher,
     run: PathBuf,
     pub output: String,
 }
 
 impl Terminal {
     pub fn resume(project: &Project, session: &str) -> Self {
+        let (mut terminal, _) = Self::start(project, &["-r", session]);
+        terminal.wait_for("MOCK-OK");
+        terminal
+    }
+
+    pub fn login(project: &Project, input: &[u8]) -> (ExitStatus, String) {
+        let (mut terminal, _slave) = Self::start(project, &["auth", "login", "lab"]);
+        terminal.wait_for("API key for lab: ");
+        terminal.master.write_all(input).unwrap();
+        let status = terminal.finish();
+        terminal.assert_echo();
+        (status, terminal.output)
+    }
+
+    pub fn terminated_login(project: &Project) -> ExitStatus {
+        let (mut terminal, _slave) = Self::start(project, &["auth", "login", "lab"]);
+        terminal.wait_for("API key for lab: ");
+        assert_eq!(unsafe { libc::kill(terminal.pid(), libc::SIGTERM) }, 0);
+        let status = terminal.finish();
+        terminal.assert_echo();
+        status
+    }
+
+    fn assert_echo(&self) {
+        let mut mode = std::mem::MaybeUninit::uninit();
+        // macOS revokes the slave once the session leader exits.
+        assert_eq!(
+            unsafe { libc::tcgetattr(self.master.as_raw_fd(), mode.as_mut_ptr()) },
+            0,
+            "{}",
+            io::Error::last_os_error()
+        );
+        assert_ne!(unsafe { mode.assume_init() }.c_lflag & libc::ECHO, 0);
+    }
+
+    fn start(project: &Project, args: &[&str]) -> (Self, File) {
         let mut size = libc::winsize {
             ws_row: 40,
             ws_col: 140,
@@ -333,11 +391,11 @@ impl Terminal {
             );
         }
 
-        let mut command = project.command("elsewhere", &["-r", session]);
+        let mut command = project.command("elsewhere", args);
         command
             .stdin(slave.try_clone().unwrap())
             .stdout(slave.try_clone().unwrap())
-            .stderr(slave);
+            .stderr(slave.try_clone().unwrap());
         unsafe {
             command.pre_exec(|| {
                 if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
@@ -353,14 +411,13 @@ impl Terminal {
             .root
             .join("data/run")
             .join(launcher.0.id().to_string());
-        let mut terminal = Self {
+        let terminal = Self {
             launcher,
             master,
             run,
             output: String::new(),
         };
-        terminal.wait_for("MOCK-OK");
-        terminal
+        (terminal, slave)
     }
 
     pub fn pid(&self) -> i32 {
