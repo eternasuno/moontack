@@ -304,7 +304,9 @@ agent.config({
 - [x] **接入工具**：新建 `crates/guard`，在 `Stage::Gate` 检查 `read`、`edit`、`write`、`shell` 并用自己的询问，会话授权随会话保存，提供 `/permissions`。保留 rig 的 `shell` 注册以沿用界面，扩展它的参数定义，并在每次调用时换上带沙箱的执行方式；不能改共用的 `Processes`，否则会影响剪贴板和 `key_command`。`ApprovalPlugin` 只留给 `confirm = true` 的 Lua 工具。
 - [x] **`AGENTS.md`**：`crates/moontack/src/agents_md.rs` 取代 `AgentsMdPlugin`。
 - [x] **接入 Lua**：`fs`、`sh`、`http` 在执行中途询问并等待回答。
-- [ ] 重跑第 3 步受影响的项目，更新“Lua API”和“已知限制”。
+- [x] 重跑第 3 步受影响的项目，更新“Lua API”和“已知限制”。
+
+**已完成**（2026-12-26，aarch64 macOS 27.3.1，提交 `da6035f` 的 release 版，模型 `codex/gpt-6-luna`）。体积 47.0 MB；启动并静置 1 分钟后启动器 9056 KB，agent 47520 KB，合计约 55 MB；连续 10 次工具调用全部正确，第 11 次报错后正常回答；agent 写出并注册的 Lua 插件与命令行统计一致，写配置目录时每次都询问。另在 tmux 里试过：文件、命令、联网和 `http.get` 的询问，单次和会话授权，附说明的拒绝，按 Esc 停止脚本，等待超过 30 秒后继续，`/permissions` 查看和撤销，恢复会话后授权仍在。
 
 完成标准，均有自动化测试：
 
