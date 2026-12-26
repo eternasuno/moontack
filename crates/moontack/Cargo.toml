@@ -6,6 +6,9 @@ publish = false
 
 [dependencies]
 custom-provider.workspace = true
+guard.workspace = true
+permissions.workspace = true
+sandbox.workspace = true
 http = "1"
 libc = "0.2"
 moontack-lua.workspace = true

@@ -1,5 +1,7 @@
 use custom_provider::{CustomProviderPlugin, CustomProviders};
-use moontack_lua::LuaEnv;
+use guard::GuardPlugin;
+use moontack_lua::{LuaEnv, LuaSetup};
+use permissions::{Config, Locations, Policy};
 use rig_harness::{
     App, AppExit, Loaded, PluginGroup, PluginGroupBuilder,
     prelude::{Processes, ProjectRoot, Settings},
@@ -10,10 +12,18 @@ pub fn run(config_dir: PathBuf) -> AppExit {
     let project = ProjectRoot::default();
     let processes = Processes::default();
     let setup = moontack_lua::load(LuaEnv {
-        config_dir,
+        config_dir: config_dir.clone(),
         project: project.clone(),
         processes: processes.clone(),
     });
+    let guard = match guard(&setup, project.0.clone(), config_dir) {
+        Ok(guard) => guard,
+        Err(reason) => {
+            eprintln!("moontack: permissions: {reason}");
+
+            return AppExit::error();
+        }
+    };
     let mut app = App::new();
     app.set_error_handler(rig_harness::error::warn);
     app.insert_resource(project)
@@ -24,6 +34,7 @@ pub fn run(config_dir: PathBuf) -> AppExit {
             rig_harness::HeadlessPlugins,
             rig_harness::RigHarnessPlugins,
             Chosen,
+            guard,
             setup.plugin,
         ));
 
@@ -31,6 +42,33 @@ pub fn run(config_dir: PathBuf) -> AppExit {
     rig_harness::check_stages_at_start(&mut app);
 
     rig_harness::run(app)
+}
+
+fn guard(setup: &LuaSetup, project: PathBuf, config_dir: PathBuf) -> Result<GuardPlugin, String> {
+    let config = if setup.permissions.is_null() {
+        Config::default()
+    } else {
+        Config::parse(setup.permissions.clone())?
+    };
+    let config = if setup.error.is_some() {
+        config.without_allowances()
+    } else {
+        config
+    };
+    let data_dir = crate::paths::data()?;
+    let locations = Locations {
+        project,
+        home: std::env::home_dir().ok_or("no home directory")?,
+        config_dir,
+        auth_dir: data_dir.join("auth"),
+        data_dir,
+    };
+    let keys = setup
+        .providers
+        .iter()
+        .filter_map(|entry| entry.get("key_env")?.as_str().map(str::to_owned))
+        .collect();
+    GuardPlugin::new(Policy::new(config, locations)?, keys)
 }
 
 struct Chosen;

@@ -138,4 +138,29 @@ impl Config {
 
         Ok(config)
     }
+
+    pub fn without_allowances(mut self) -> Self {
+        for allowed in [
+            &mut self.paths.read,
+            &mut self.paths.write,
+            &mut self.shell.allow,
+            &mut self.shell.network,
+            &mut self.shell.full,
+            &mut self.http.allow,
+        ] {
+            allowed.clear();
+        }
+
+        for default in [
+            &mut self.paths.default,
+            &mut self.shell.default,
+            &mut self.http.default,
+        ] {
+            if *default == Decision::Allow {
+                *default = Decision::Ask;
+            }
+        }
+
+        self
+    }
 }

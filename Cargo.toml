@@ -13,6 +13,9 @@ bevy_ecs = { version = "0.20", default-features = false }
 bevy_tasks = { version = "0.20", default-features = false }
 serde_json = "1"
 rig-tui = { git = "https://github.com/0xPlaygrounds/rig", rev = "ba13f96a78f2446381a95c1fbddfff2921aec89f" }
+guard = { path = "crates/guard" }
+permissions = { path = "crates/permissions" }
+sandbox = { path = "crates/sandbox" }
 custom-provider = { path = "crates/custom-provider" }
 moontack-lua = { path = "crates/moontack-lua" }
 

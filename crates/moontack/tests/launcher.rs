@@ -335,3 +335,153 @@ fn late_init_error_is_reported_and_keeps_the_model() {
     assert!(output.stderr.contains("late boom"), "{output:?}");
     assert_eq!(project.request().body["model"], "mock");
 }
+
+fn guarded(project: &Project, name: &str, args: serde_json::Value) -> support::Output {
+    project.run(
+        "project",
+        &["--answer=allow", "-p", &format!("GUARD {name} {args}")],
+    )
+}
+
+#[test]
+fn guard_shell_sandbox_network_and_full() {
+    let project = Project::new();
+    fs::write(project.root.join("project/inside"), "PROJECT-OK").unwrap();
+    fs::write(project.root.join("outside"), "OUTSIDE-OK").unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let command = format!(
+        r#"cat inside; echo; cat ../outside 2>/dev/null || echo blocked; if test -n "${{LAB_KEY+x}}"; then echo LEAK; fi; /bin/bash -c 'echo hello >/dev/tcp/127.0.0.1/{port}' 2>/dev/null"#
+    );
+    for access in [None, Some("network"), Some("full")] {
+        let mut args = serde_json::json!({"command":command});
+        if let Some(access) = access {
+            args["access"] = access.into();
+        }
+
+        let output = guarded(&project, "shell", args);
+        output.answer("PROJECT-OK");
+        assert!(!output.stdout.contains("LEAK"));
+        assert_eq!(
+            output.stdout.contains("OUTSIDE-OK"),
+            access == Some("full"),
+            "{output:?}"
+        );
+        assert_eq!(listener.accept().is_ok(), access.is_some(), "{output:?}");
+        assert_eq!(
+            output.stdout.contains("ran in the sandbox"),
+            access.is_none(),
+            "{output:?}"
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn guard_shell_runs_in_a_worktree_and_protects_its_git_file() {
+    let project = Project::new();
+    let git = project.root.join("project/.git");
+    fs::write(&git, "gitdir: elsewhere").unwrap();
+    let command = "echo x > .git; echo RAN > file; cat file";
+    let output = guarded(&project, "shell", serde_json::json!({"command":command}));
+    output.answer("RAN");
+    assert_eq!(fs::read_to_string(git).unwrap(), "gitdir: elsewhere");
+}
+
+#[test]
+fn guard_invalid_configuration_stops_startup() {
+    let project = Project::new();
+    fs::write(
+        project.root.join("conf/init.lua"),
+        "agent.config({permissions={typo={}}})",
+    )
+    .unwrap();
+    let output = project.run("project", &["-p", "hello"]);
+    assert!(!output.status.success());
+    assert!(
+        output.stderr.contains("moontack: permissions:") && output.stderr.contains("typo"),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn guard_failed_init_keeps_denials_and_drops_allowances() {
+    let project = Project::new();
+    let init = project.root.join("conf/init.lua");
+    let text = fs::read_to_string(&init).unwrap();
+    let rules = r#"agent.config({ model = { effort = "bad" }, permissions = { shell = { allow = { "echo *" }, deny = { "touch *" } } } })"#;
+    fs::write(&init, format!("{text}\n{rules}")).unwrap();
+    let denied = guarded(
+        &project,
+        "shell",
+        serde_json::json!({"command":"touch made"}),
+    );
+    denied.answer("permission rule");
+    assert!(!project.root.join("project/made").exists());
+
+    let args = serde_json::json!({"command":"echo hi"});
+    let asked = project.run("project", &["-p", &format!("GUARD shell {args}")]);
+    asked.answer("nobody can answer");
+}
+
+#[test]
+fn guard_auth_is_never_read() {
+    let project = Project::new();
+    fs::create_dir_all(project.root.join("data/auth")).unwrap();
+    fs::write(project.root.join("data/auth/private"), "forbidden-content").unwrap();
+    let output = guarded(
+        &project,
+        "read",
+        serde_json::json!({"path":"../data/auth/private"}),
+    );
+    output.answer("permission rule");
+    assert!(!output.stdout.contains("forbidden-content"));
+}
+
+#[test]
+fn guard_timeout_ends_the_process_group() {
+    let project = Project::new();
+    let args = serde_json::json!({"command":"sleep 30 & echo $$ $! > ids; wait", "timeout_secs":1});
+    let output = guarded(&project, "shell", args);
+    output.answer("timed out");
+    let ids = fs::read_to_string(project.root.join("project/ids")).unwrap();
+    let [leader, child]: [i32; 2] = ids
+        .split_whitespace()
+        .map(|s| s.parse().unwrap())
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    for pid in [-leader, child] {
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+    }
+}
+
+#[test]
+fn guard_shell_schema_git_config_and_private_temp_cleanup() {
+    let project = Project::new();
+    fs::write(project.root.join("home/.gitconfig"), "").unwrap();
+    let command = r#"printf '%s' "$TMPDIR" > temp-path; test "$GIT_CONFIG_GLOBAL" = /dev/null && touch "$TMPDIR/file" && echo TEMP-OK"#;
+    let output = guarded(&project, "shell", serde_json::json!({"command":command}));
+    output.answer("TEMP-OK");
+    let temp = fs::read_to_string(project.root.join("project/temp-path")).unwrap();
+    assert!(Path::new(&temp).is_absolute());
+    assert!(!Path::new(&temp).try_exists().unwrap());
+    let request = project.request();
+    let shell = request.body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| &tool["function"])
+        .find(|function| function["name"] == "shell")
+        .unwrap();
+    assert_eq!(
+        shell["parameters"]["properties"]["access"]["enum"],
+        serde_json::json!(["network", "full"])
+    );
+    assert!(shell["description"].as_str().unwrap().contains("$TMPDIR"));
+}

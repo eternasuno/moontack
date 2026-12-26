@@ -12,6 +12,11 @@ use std::{
 };
 
 fn main() -> ExitCode {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() == Some(std::ffi::OsStr::new("__sandbox")) {
+        sandbox::run(args);
+    }
+
     match run() {
         Ok(code) => code,
         Err(error) => {

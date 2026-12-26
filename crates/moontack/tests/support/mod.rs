@@ -66,6 +66,20 @@ fn chat(body: &Value) -> String {
     let last = body["messages"].as_array().unwrap().last().unwrap();
     let content = last["content"].to_string();
     let (delta, finish) = match last["role"].as_str() {
+        Some("user") if content.contains("GUARD ") => {
+            let prompt = last["content"]
+                .as_str()
+                .or_else(|| last["content"][0]["text"].as_str())
+                .unwrap();
+            let (_, request) = prompt.split_once("GUARD ").unwrap();
+            let (name, arguments) = request.split_once(' ').unwrap();
+            (
+                json!({"role":"assistant", "tool_calls":[{
+                    "index":0, "id":"guard", "type":"function", "function":{"name":name,"arguments":arguments}
+                }]}),
+                "tool_calls",
+            )
+        }
         Some("user") if content.contains("CWD") => (
             json!({"role":"assistant", "tool_calls":[{
                 "index":0, "id":"call1", "type":"function", "function":{"name":"cwd", "arguments":"{}"}

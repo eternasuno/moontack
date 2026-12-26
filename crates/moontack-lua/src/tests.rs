@@ -775,3 +775,22 @@ fn model_receives_default_or_configured_system_prompt() {
         }
     }
 }
+
+#[test]
+fn permissions_merge_separately_from_rig_settings() {
+    let (_, setup) = setup_with(
+        "permissions_merge",
+        Some(
+            r#"
+        agent.config({permissions = {paths = {read = {"a"}}, shell = {deny = {"x", "y"}}}})
+        agent.config({permissions = {shell = {deny = {"z"}, allow = {"ls"}}}})
+    "#,
+        ),
+    );
+    assert_eq!(setup.error, None);
+    assert!(!setup.settings.contains("permissions"));
+    assert_eq!(
+        setup.permissions,
+        json!({"paths":{"read":["a"]}, "shell":{"deny":["z"], "allow":["ls"]}})
+    );
+}

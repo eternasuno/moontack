@@ -1,0 +1,19 @@
+[package]
+name = "guard"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+bevy_ecs.workspace = true
+bevy_reflect = { version = "0.20", default-features = false }
+permissions.workspace = true
+rig-basics.workspace = true
+rig-harness.workspace = true
+sandbox.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json.workspace = true
+tempfile = "3"
+
+[dev-dependencies]
+rig-harness-test-support.workspace = true

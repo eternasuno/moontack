@@ -15,6 +15,7 @@ use serde_json::{Map, Value};
 pub struct Options {
     settings: Map<String, Value>,
     pub toml: String,
+    pub permissions: Value,
     pub defaults: Defaults,
 }
 
@@ -31,6 +32,12 @@ impl Options {
         let Value::Object(mut options) = options else {
             return Err(Error::runtime("agent.config expects an object"));
         };
+        match (&mut self.permissions, options.remove("permissions")) {
+            (Value::Object(old), Some(Value::Object(new))) => merge(old, new),
+            (old, Some(new)) => *old = new,
+            (_, None) => {}
+        }
+
         let mut defaults = self.defaults.clone();
         if let Some(prompt) = options.remove("system_prompt") {
             defaults.system_prompt = Some(string("system_prompt", prompt)?);

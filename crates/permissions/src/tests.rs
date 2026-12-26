@@ -495,3 +495,36 @@ fn defaults_and_explicit_ask() {
         ));
     }
 }
+
+#[test]
+fn without_allowances_keeps_only_restrictions() {
+    let temp = Temp::new();
+    let config = Config::parse(json!({
+        "paths":{"read":["~/docs"],"write":["~/notes"],"deny":["secret"],"default":"allow"},
+        "shell":{"allow":["a"],"network":["b"],"full":["c"],"deny":["d"],"default":"allow"},
+        "http":{"allow":["ok"],"deny":["bad"],"default":"deny"},
+    }))
+    .unwrap()
+    .without_allowances();
+    let policy = Policy::new(config, temp.locations()).unwrap();
+    let grants = Grants::default();
+    assert_eq!(policy.file(&grants, Write, Path::new("inside")), Allow);
+    for verdict in [
+        policy.file(&grants, Read, Path::new("~/docs/x")),
+        policy.file(&grants, Read, Path::new("~/notes/x")),
+        policy.command(&grants, "a", Sandboxed),
+        policy.command(&grants, "b", Network),
+        policy.command(&grants, "c", Full),
+    ] {
+        assert!(matches!(verdict, Ask(_)));
+    }
+
+    for verdict in [
+        policy.file(&grants, Read, Path::new("secret")),
+        policy.command(&grants, "d", Sandboxed),
+        policy.host(&grants, "bad"),
+        policy.host(&grants, "ok"),
+    ] {
+        assert!(matches!(verdict, Deny(_)));
+    }
+}

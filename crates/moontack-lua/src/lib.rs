@@ -18,7 +18,7 @@ use vm::{CommandSpec, PluginVm, ToolSpec, VmConfig};
 
 const PLUGIN_NAME: &str = "moontack-lua";
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
-const CONFIRMED_BUILTINS: [&str; 4] = ["write", "edit", "shell", "run_lua"];
+const CONFIRMED_BUILTINS: [&str; 1] = ["run_lua"];
 const RUN_LUA_DESCRIPTION: &str = "Run Luau in a fresh VM. Use return to give the result. \
     require(\"name\") loads modules from the config directory's lua/. Paths and shell commands start at the project root. \
     Available functions include fs.read(path) -> string, fs.write(path, content) -> nil, \
@@ -33,6 +33,7 @@ pub struct LuaEnv {
 
 pub struct LuaSetup {
     pub settings: String,
+    pub permissions: serde_json::Value,
     pub providers: Vec<serde_json::Value>,
     pub error: Option<String>,
     pub plugin: LuaPlugin,
@@ -69,6 +70,7 @@ fn load_with_timeout(env: LuaEnv, timeout: Duration) -> LuaSetup {
 
     LuaSetup {
         settings: registered.options.toml,
+        permissions: registered.options.permissions,
         providers: registered.providers,
         error: registered.error.clone(),
         plugin: LuaPlugin {
