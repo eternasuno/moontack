@@ -337,7 +337,7 @@ agent.config({
 
 ### 5. 发布
 
-- [ ] 为 Linux 和 macOS 的 x86_64、aarch64 构建可执行文件，附带所用依赖的许可证，包括 `crates/moontack/LICENSE-rig`。
+- [ ] 为 Linux 的 x86_64、aarch64 和 macOS 的 aarch64 构建可执行文件（不支持 x86_64 macOS），附带所用依赖的许可证，包括 `crates/moontack/LICENSE-rig`。
 - [ ] macOS 打包时去掉 nix 依赖：devenv 编译出的文件会链接 `/nix/store` 里的 libiconv，在没有 nix 的机器上无法启动。用 `install_name_tool -change <nix 路径> /usr/lib/libiconv.2.dylib` 替换，再用 `codesign -f -s - -o restrict` 重新签名（`restrict` 用来隐藏环境变量，见第 4 步）；用 `otool -L` 确认没有 `/nix/store`。已在副本上验证可行。
 
 完成标准：在每个平台的干净环境里，下载、用 `init.lua` 配置模型、对话和加载 Lua 插件都能成功。
