@@ -2,8 +2,14 @@ mod host;
 mod options;
 mod vm;
 
+use guard::Workers;
+use rig_harness::rig_core::{
+    effect::{EffectId, EffectKind, HandlerDescriptor},
+    serve::{Dispatch, ErasedHandler, Reply, Serve},
+};
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bevy_tasks::AsyncComputeTaskPool;
@@ -18,12 +24,11 @@ use vm::{CommandSpec, PluginVm, ToolSpec, VmConfig};
 
 const PLUGIN_NAME: &str = "moontack-lua";
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
-const CONFIRMED_BUILTINS: [&str; 1] = ["run_lua"];
 const RUN_LUA_DESCRIPTION: &str = "Run Luau in a fresh VM. Use return to give the result. \
-    require(\"name\") loads modules from the config directory's lua/. Paths and shell commands start at the project root. \
+    require(\"name\") loads modules from the config directory's lua/. Paths and shell commands start at the project root. Ordinary project files are free, other paths ask permission. \
     Available functions include fs.read(path) -> string, fs.write(path, content) -> nil, \
-    sh(command) -> { stdout = string, stderr = string, code = integer or nil }, \
-    http.get(url) -> string, json.encode(value) -> string, json.decode(string) -> value.";
+    sh(command, options?) runs in a sandbox without network. Request {access = \"network\"} for network or {access = \"full\"} to leave the sandbox. sh returns { stdout = string, stderr = string, code = integer or nil }, \
+    http.get(url) -> string asks per host, json.encode(value) -> string, json.decode(string) -> value.";
 
 pub struct LuaEnv {
     pub config_dir: PathBuf,
@@ -106,7 +111,7 @@ impl Plugin for LuaPlugin {
 
         options::install(app, self.defaults.clone());
         rig_harness::load::<ApprovalPlugin>(app, "rig-basics", "");
-        app.insert_resource(ConfirmedTools(CONFIRMED_BUILTINS.map(str::to_owned).into()))
+        app.init_resource::<ConfirmedTools>()
             .insert_resource(self.clone())
             .add_systems(Startup, register_plugins)
             .add_systems(AgentPass, confirm_calls.in_set(Stage::Gate))
@@ -114,7 +119,7 @@ impl Plugin for LuaPlugin {
     }
 }
 
-#[derive(Resource)]
+#[derive(Resource, Default)]
 struct ConfirmedTools(HashSet<String>);
 
 struct CommandOutput {
@@ -149,6 +154,23 @@ fn register_plugins(world: &mut World) {
     }
 }
 
+struct LuaHandler(ErasedHandler);
+
+impl Serve for LuaHandler {
+    fn descriptor(&self) -> HandlerDescriptor {
+        self.0.descriptor()
+    }
+
+    fn footprint(&self, kind: &EffectKind) -> Option<Touches> {
+        self.0.footprint(kind)
+    }
+
+    async fn serve(&self, kind: EffectKind, dispatch: Dispatch) -> Reply {
+        let id = dispatch.id();
+        self.0.handle(kind, dispatch.with_scope(Arc::new(id))).await
+    }
+}
+
 fn add_run_lua(world: &mut World, config: VmConfig) -> Result<(), String> {
     let name = ToolName::new("run_lua").map_err(|error| error.to_string())?;
     let parameters = serde_json::json!({
@@ -156,6 +178,7 @@ fn add_run_lua(world: &mut World, config: VmConfig) -> Result<(), String> {
         "properties": { "code": { "type": "string" } },
         "required": ["code"]
     });
+    let workers = world.get_resource::<Workers>().cloned();
     let tool = DynamicTool::new_with_context(
         name,
         RUN_LUA_DESCRIPTION,
@@ -163,6 +186,10 @@ fn add_run_lua(world: &mut World, config: VmConfig) -> Result<(), String> {
         move |context, arguments| {
             let token = context.scope::<CancelToken>();
             let config = config.clone();
+            let guard = workers
+                .as_ref()
+                .zip(context.scope::<EffectId>())
+                .map(|(workers, id)| workers.tool(*id, "run_lua".into(), token.clone()));
 
             Box::pin(blocking(move || {
                 let code = arguments["code"]
@@ -170,7 +197,7 @@ fn add_run_lua(world: &mut World, config: VmConfig) -> Result<(), String> {
                     .ok_or_else(|| ToolExecutionError::other("code must be a string"))?;
 
                 config
-                    .run(code, token)
+                    .run(code, token, guard)
                     .map(ToolOutput::text)
                     .map_err(|error| ToolExecutionError::other(error.to_string()))
             }))
@@ -178,7 +205,11 @@ fn add_run_lua(world: &mut World, config: VmConfig) -> Result<(), String> {
     );
     let (definition, handler, _) = tool.into_parts();
     world
-        .spawn_tool(definition, handler, ToolOptions::default())
+        .spawn_tool(
+            definition,
+            ErasedHandler::new(LuaHandler(handler)),
+            ToolOptions::default(),
+        )
         .ok_or_else(|| "Lua tool `run_lua` skipped: the name is taken".to_owned())?;
 
     Ok(())
@@ -195,6 +226,7 @@ fn add_tool(world: &mut World, vm: &PluginVm, spec: ToolSpec) -> Result<(), Stri
         ToolName::new(&name).map_err(|error| format!("Lua tool `{name}` skipped: {error}"))?;
     let vm = vm.clone();
     let called = name.clone();
+    let workers = world.get_resource::<Workers>().cloned();
     let tool = DynamicTool::new_with_context(
         tool_name,
         description,
@@ -203,9 +235,13 @@ fn add_tool(world: &mut World, vm: &PluginVm, spec: ToolSpec) -> Result<(), Stri
             let token = context.scope::<CancelToken>();
             let vm = vm.clone();
             let name = called.clone();
+            let guard = workers
+                .as_ref()
+                .zip(context.scope::<EffectId>())
+                .map(|(workers, id)| workers.tool(*id, name.clone(), token.clone()));
 
             Box::pin(blocking(move || {
-                vm.call_tool(name, arguments, token)
+                vm.call_tool(name, arguments, token, guard)
                     .map(ToolOutput::text)
                     .map_err(ToolExecutionError::other)
             }))
@@ -213,7 +249,11 @@ fn add_tool(world: &mut World, vm: &PluginVm, spec: ToolSpec) -> Result<(), Stri
     );
     let (definition, handler, _) = tool.into_parts();
     world
-        .spawn_tool(definition, handler, ToolOptions::default())
+        .spawn_tool(
+            definition,
+            ErasedHandler::new(LuaHandler(handler)),
+            ToolOptions::default(),
+        )
         .ok_or_else(|| format!("Lua tool `{name}` skipped: the name is taken"))?;
 
     if confirm {
@@ -239,13 +279,18 @@ fn add_command(world: &mut World, vm: &PluginVm, spec: CommandSpec) -> Result<()
 
     let vm = vm.clone();
     let system = world.register_system(
-        move |In(args): In<CommandArgs>, wake: Res<Wake>, mut commands: Commands| {
+        move |In(args): In<CommandArgs>,
+              wake: Res<Wake>,
+              workers: Option<Res<Workers>>,
+              mut commands: Commands| {
             let vm = vm.clone();
             let name = name.clone();
             let CommandArgs { agent, args, .. } = args;
+            let task = commands.spawn_empty().id();
+            let guard = workers.map(|workers| workers.command(task, agent, format!("/{name}")));
             let run = async move {
                 let result = blocking(move || {
-                    vm.run_command(name, args)
+                    vm.run_command(name, args, guard)
                         .map_err(ToolExecutionError::other)
                 })
                 .await
@@ -253,7 +298,9 @@ fn add_command(world: &mut World, vm: &PluginVm, spec: CommandSpec) -> Result<()
 
                 CommandOutput { agent, result }
             };
-            commands.spawn(Running::spawn(AsyncComputeTaskPool::get(), &wake, run));
+            commands
+                .entity(task)
+                .insert(Running::spawn(AsyncComputeTaskPool::get(), &wake, run));
         },
     );
     world.entity_mut(system.entity()).insert((

@@ -2282,7 +2282,9 @@ version = "0.0.0"
 dependencies = [
  "bevy_ecs",
  "bevy_tasks",
+ "guard",
  "mlua",
+ "permissions",
  "reqwest",
  "rig-basics",
  "rig-harness",

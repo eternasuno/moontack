@@ -109,20 +109,20 @@ require("rss").setup()
 
 | 函数 | 行为 |
 | --- | --- |
-| `agent.config(options)` | `model`（`default`、`effort`、`cache`）和 `system_prompt` 由 Moontack 处理；其余键对应 rig 的同名设置表，如 `status`、`compaction`。多次调用时，后面的值按键覆盖前面的 |
+| `agent.config(options)` | `model`（`default`、`effort`、`cache`）、`system_prompt` 和 `permissions`（见“权限系统”）由 Moontack 处理；其余键对应 rig 的同名设置表，如 `status`、`compaction`。多次调用时，后面的值按键覆盖前面的 |
 | `agent.provider(spec)` | 添加一组模型。provider 提供名称、共用的密钥和 `headers`。密钥默认用 `moontack auth login <名称>` 保存的，也可以改用 `key_env` 或 `key_command`；`api` 和 `base_url` 可以写在每个模型上，provider 上的值只是默认值。`api` 可选 `openai-chat`、`openai-responses`、`anthropic`。只能使用 `models` 里列出的模型 |
 | `agent.tool(spec)`、`agent.command(name, help, run)` | 注册工具和斜杠命令 |
-| `fs.read(path)`、`fs.write(path, content)` | 相对路径从项目目录算；不创建上级目录 |
-| `sh(command)` | 返回 `{ stdout, stderr, code }`；非零退出不报错，超时会结束整个进程组 |
-| `http.get(url)` | 返回正文；跟随重定向；非 2xx 报错 |
+| `fs.read(path)`、`fs.write(path, content)` | 相对路径从项目目录算；不创建上级目录；项目外的路径会询问 |
+| `sh(command, options)` | 返回 `{ stdout, stderr, code }`；非零退出不报错，超时会结束整个进程组。按命令规则询问，在沙箱里运行；`options` 可以是 `{ access = "network" }` 或 `{ access = "full" }` |
+| `http.get(url)` | 返回正文；最多跟随 10 次重定向；非 2xx 报错。按域名询问；本机和内网地址只有写在 `http.allow` 里才能访问 |
 | `json.encode(value)`、`json.decode(text)` | JSON 的 null 变成 nil |
 
 - **调用时机**：`agent.*` 只能在 `init.lua` 加载期间调用；`run_lua` 里没有 `agent`。
 - **返回值**：字符串按 UTF-8 返回，无效字节会被替换；nil 变成空字符串；其他值转成 JSON，不能转换时报错。
 - **错误**：回调报错会作为工具结果返回给模型；`init.lua` 报错时显示提示，保留报错前已完成的配置和注册，agent 照常启动。设置的值不合法时，rig 会拒绝启动并说明原因。
-- **超时**：加载、工具、命令、`run_lua` 每次从开始执行起有 30 秒（`CALL_TIMEOUT`），不含排队。文件读写等阻塞操作和进程清理可能使实际时间更长。常驻 VM 超时或中断后，已修改的 Lua 状态不会回滚。
+- **超时**：加载、工具、命令、`run_lua` 每次从开始执行起有 30 秒（`CALL_TIMEOUT`），不含排队和等待用户回答的时间。文件读写等阻塞操作和进程清理可能使实际时间更长。常驻 VM 超时或中断后，已修改的 Lua 状态不会回滚。
 - **中断**：中断对话会停止正在运行的工具：`sh` 的进程组先收到 SIGTERM，2 秒后仍未退出则强制结束；Lua 代码随即停止；排队中的调用不再执行。正在进行的 `http.get` 要等到返回或超时，斜杠命令不受影响。
-- **确认**：`run_lua` 每次都要确认；插件工具只在 `confirm = true` 时确认；`read`、`edit`、`write`、`shell` 按权限规则询问，见“权限系统”。插件工具内部调用 `sh`、`fs.write` 不会再次确认。
+- **确认**：内置工具和 Lua 里的 `fs`、`sh`、`http` 按权限规则逐次询问，见“权限系统”。插件工具设置 `confirm = true` 时，运行前还会整体确认一次。选“拒绝”时脚本收到错误，可以用 `pcall` 处理，本次运行里同一请求不再询问；按 Esc 关闭询问会停止整段代码。
 
 ## 搭建环境
 
@@ -233,7 +233,7 @@ cargo run -p moontack -- -p "/rss"
 
 - **`access` 参数**：`shell` 增加可选的 `access`，Lua 写成 `sh(command, { access = "network" })`。`network` 表示仍在沙箱里但可以联网，`full` 表示不加沙箱。沙箱内的命令失败时，结果里附一句说明，告诉模型可以这样申请。程序不自动重跑命令，因为命令可能已执行了一部分。
 - **`run_lua`**：本身不再整体确认，里面的 `fs`、`sh`、`http` 逐次检查。插件工具和斜杠命令的回调相同，`confirm = true` 仍会先确认整个工具。`init.lua` 加载期间不检查，因为那是用户自己的配置；加载结束后，`require` 只能读取解析符号链接后仍在 `lua/` 里的文件。等待回答的时间不计入超时；中断对话会取消等待。等待期间把调用标为 `Foreground`，否则 rig 会在 15 秒后把它转到后台。
-- **`AGENTS.md`**：rig 自带的插件会跟随符号链接，把项目外的内容带给模型，所以换成自己的：项目和上级目录里的 `AGENTS.md`，解析后不在原目录里就跳过。
+- **`AGENTS.md`**：rig 自带的插件会跟随符号链接，把项目外的内容带给模型，所以换成自己的：项目和上级目录里的 `AGENTS.md`，解析后不在原目录里就跳过。数据目录里用户自己的 `AGENTS.md` 不受此限。
 - **用户自己的操作不检查**：输入 `@路径` 附加文件、`key_command`、剪贴板。
 - **没人能回答时**：需要询问的一律拒绝。`--answer=allow` 等于每次都选“允许这一次”，不能越过拒绝。
 
@@ -302,8 +302,8 @@ agent.config({
 - [x] **规则**：新建 `crates/permissions`，不依赖 rig。包括配置、路径判断、命令拆分、会话授权。除单元测试外，还随机生成命令，把规则放行的 32 万条交给 `/bin/sh` 和 `dash` 执行，没有发现多执行的程序；升级 tree-sitter-bash 或改动 `shell.rs` 后要重做。
 - [x] **沙箱**：`crates/sandbox`，内部入口，macOS 和 Linux 两种实现，用真实进程测试。在 aarch64 macOS 27.3.1 和 aarch64 Alpine 3.25（内核 7.3，QEMU，root 和普通用户）上通过；x86_64 Linux 只编译过，内核 6.2 附近的旧版本没有测。
 - [x] **接入工具**：新建 `crates/guard`，在 `Stage::Gate` 检查 `read`、`edit`、`write`、`shell` 并用自己的询问，会话授权随会话保存，提供 `/permissions`。保留 rig 的 `shell` 注册以沿用界面，扩展它的参数定义，并在每次调用时换上带沙箱的执行方式；不能改共用的 `Processes`，否则会影响剪贴板和 `key_command`。`ApprovalPlugin` 只留给 `confirm = true` 的 Lua 工具。
-- [ ] **`AGENTS.md`**：换掉 `AgentsMdPlugin`。
-- [ ] **接入 Lua**：`fs`、`sh`、`http` 在执行中途询问并等待回答。
+- [x] **`AGENTS.md`**：`crates/moontack/src/agents_md.rs` 取代 `AgentsMdPlugin`。
+- [x] **接入 Lua**：`fs`、`sh`、`http` 在执行中途询问并等待回答。
 - [ ] 重跑第 3 步受影响的项目，更新“Lua API”和“已知限制”。
 
 完成标准，均有自动化测试：
@@ -321,6 +321,8 @@ agent.config({
 **已知边界**：
 
 - `access = "full"` 的命令不受任何文件限制，包括读取密钥，确认框要写明这一点。
+- 停止 Lua 代码在函数调用、返回和循环处生效，停止前可能再执行几条普通赋值，但不能再访问文件、命令或网络。
+- 插件工具和斜杠命令共用一个线程，其中一个等待回答时，后面的要排队。
 - 会话授权属于整个会话，在会话里回退或分叉对话后仍有效。
 - 命令规则只看命令文本，拦不住换一种写法（如 `/usr/bin/git push`、`git -c a=b push`、`env git push`）和 `make`、脚本等间接执行的命令，所以拒绝规则只防误操作；真正的限制来自沙箱。
 - Linux 的 Landlock 不能在可写目录里排除子路径而不影响在其上级目录新建文件，所以沙箱内的命令可以写 `.git/hooks` 和 `.git/config`；macOS 可以拦住。`auth/`、`paths.deny` 和配置目录通过逐项放行同级目录来排除，代价是不能在它们的上级目录里直接新建文件，例如 `deny = { ".env" }` 时不能在项目根目录新建文件；被排除目录里的文件名仍可见，内容不可读；同级条目越多，每次启动命令越慢。

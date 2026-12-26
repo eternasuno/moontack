@@ -3,7 +3,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::time::Instant;
 
-use rig_basics::approval::ALLOW;
+use permissions::{Config, Locations, Policy};
+use rig_basics::coding_tools::{ReadTool, ShellTool};
 use rig_harness::ask::{Answer, AskPlugin};
 use rig_harness::rig_core::Model;
 use rig_harness::rig_core::test_utils::{MockRuntime, MockScript};
@@ -94,16 +95,41 @@ fn app_from_setup(
     approvals: usize,
 ) -> (App, Entity, impl Fn(&mut App, DoneWhen)) {
     let (mut app, wakes) = app_on(&MemoryStore::default());
-    app.insert_resource(RigHome(home))
-        .add_plugins((AgentPlugin, SessionLogPlugin, CommandPlugin, setup.plugin))
+    let root = home.root();
+    let locations = Locations {
+        project: root.join("project"),
+        home: root.to_owned(),
+        config_dir: root.join("config"),
+        data_dir: root.join("data"),
+        auth_dir: root.join("data/auth"),
+    };
+    let config = if setup.permissions.is_null() {
+        Config::default()
+    } else {
+        Config::parse(setup.permissions).unwrap()
+    };
+    let guard = guard::GuardPlugin::new(Policy::new(config, locations).unwrap(), vec![]).unwrap();
+    app.insert_resource(setup.plugin.config.project.clone())
+        .insert_resource(RigHome(home))
+        .add_plugins((
+            AgentPlugin,
+            SessionLogPlugin,
+            CommandPlugin,
+            AskPlugin,
+            ReadTool,
+            ShellTool,
+            guard,
+            setup.plugin,
+        ))
         .init_resource::<Ended>()
         .add_observer(log_ended)
         .init_resource::<ToolOutputs>()
         .add_observer(log_tool_outputs);
 
     if approvals > 0 {
-        app.add_plugins((AskPlugin, AnswerAsks))
-            .insert_resource(Answers::new((0..approvals).map(|_| Answer::choice(ALLOW))));
+        app.add_plugins(AnswerAsks).insert_resource(Answers::new(
+            (0..approvals).map(|_| Answer::choice("allow")),
+        ));
     }
 
     collect::<Notice>(&mut app);
@@ -124,15 +150,29 @@ fn output(app: &App, call: &str) -> String {
     app.world().resource::<ToolOutputs>().0[call].clone()
 }
 
-fn approved_calls(name: &str, scripts: &[(&str, &str)]) -> App {
+fn lua_calls(name: &str, scripts: &[(&str, &str)]) -> App {
+    configured_calls(name, scripts, None, 0)
+}
+
+fn configured_calls(
+    name: &str,
+    scripts: &[(&str, &str)],
+    init: Option<&str>,
+    approvals: usize,
+) -> App {
     let turns = scripts
         .iter()
         .map(|(id, code)| calls(id, "run_lua", json!({ "code": code })));
     let model = Model::from_stream_turns(turns.chain([reply("done")]));
-    let (mut app, agent, run) = app_with(name, &model, None, scripts.len());
+    let (mut app, agent, run) = app_with(name, &model, init, approvals);
     send(&mut app, agent, "Go.");
     run(&mut app, |world| world.resource::<Ended>().0.len() == 1);
-    assert_eq!(app.world().resource::<Answers>().asked.len(), scripts.len());
+    assert_eq!(
+        app.world()
+            .get_resource::<Answers>()
+            .map_or(0, |answers| answers.asked.len()),
+        approvals
+    );
 
     app
 }
@@ -143,6 +183,7 @@ fn interrupt_app(
     tool: &str,
     args: serde_json::Value,
 ) -> (App, Entity, PathBuf) {
+    let args_shell = args["code"] == SHELL;
     let model = Model::from_stream_turns([
         calls("first", tool, args),
         calls("next", "add", json!({ "a": 32, "b": 10 })),
@@ -150,7 +191,12 @@ fn interrupt_app(
     ]);
     let init = format!("{INIT}\n{init}");
     let (home, setup) = setup_with_timeout(name, Some(&init), Duration::from_secs(20));
-    let (app, agent, _) = app_from_setup(home, setup, &model, usize::from(tool == "run_lua"));
+    let (app, agent, _) = app_from_setup(
+        home,
+        setup,
+        &model,
+        usize::from(init.contains(SHELL) || args_shell),
+    );
     let project = app.world().resource::<ProjectRoot>().0.clone();
 
     (app, agent, project)
@@ -185,7 +231,7 @@ fn check_next_turn(app: &mut App, agent: Entity) {
     assert_eq!(output(app, "next"), "42");
 }
 
-const SHELL: &str = r#"sh("trap '' TERM; sleep 30 & echo $$ > shell.pid; wait")"#;
+const SHELL: &str = r#"sh("trap '' TERM; sleep 30 & echo $$ > shell.pid; wait", {access="full"})"#;
 
 struct ShellGroup(String);
 
@@ -335,27 +381,32 @@ fn stop_turn_skips_queued_plugin_call() {
 }
 
 #[test]
-fn run_lua_without_approval_cannot_write() {
+fn run_lua_without_answerer_cannot_write_outside() {
     let model = Model::from_stream_turns([
         calls(
             "write",
             "run_lua",
-            json!({ "code": "fs.write('blocked', 'ran')" }),
+            json!({ "code": "fs.write('../blocked', 'ran')" }),
         ),
         reply("done"),
     ]);
-    let (mut app, agent, run) = app_with("run_lua_without_approval_cannot_write", &model, None, 0);
+    let (mut app, agent, run) = app_with(
+        "run_lua_without_answerer_cannot_write_outside",
+        &model,
+        None,
+        0,
+    );
     send(&mut app, agent, "Go.");
     run(&mut app, |world| world.resource::<Ended>().0.len() == 1);
 
-    assert!(output(&app, "write").contains("approval"));
-    let blocked = app.world().resource::<ProjectRoot>().0.join("blocked");
+    assert!(output(&app, "write").contains("nobody can answer"));
+    let blocked = app.world().resource::<ProjectRoot>().0.join("../blocked");
     assert!(!blocked.try_exists().unwrap());
 }
 
 #[test]
 fn run_lua_returns_values_from_fresh_vms() {
-    let app = approved_calls(
+    let app = lua_calls(
         "run_lua_returns_values_from_fresh_vms",
         &[
             ("string", "saved = 'hello'\n\nreturn saved"),
@@ -385,7 +436,7 @@ fn run_lua_loads_modules_from_home_and_reads_and_writes_in_project() {
         calls("files", "run_lua", json!({ "code": code })),
         reply("done"),
     ]);
-    let (mut app, agent, run) = app_with("run_lua_files", &model, Some(INIT), 1);
+    let (mut app, agent, run) = app_with("run_lua_files", &model, Some(INIT), 0);
     let module = RigHome::of(app.world()).root().join("lua/greeting.lua");
     fs::write(module, "return 'hello from home'").unwrap();
     send(&mut app, agent, "Go.");
@@ -398,9 +449,14 @@ fn run_lua_loads_modules_from_home_and_reads_and_writes_in_project() {
 
 #[test]
 fn sh_returns_both_streams_and_nonzero_status() {
-    let app = approved_calls(
+    let app = configured_calls(
         "sh_returns_both_streams_and_nonzero_status",
-        &[("shell", "return sh('printf out; printf err >&2; exit 7')")],
+        &[(
+            "shell",
+            "return sh('printf out; printf err >&2; exit 7', {access='full'})",
+        )],
+        None,
+        1,
     );
 
     assert_eq!(
@@ -412,9 +468,14 @@ fn sh_returns_both_streams_and_nonzero_status() {
 #[test]
 fn sh_timeout_stops_the_background_child_promptly() {
     let started = Instant::now();
-    let app = approved_calls(
+    let app = configured_calls(
         "sh_timeout_stops_the_background_child_promptly",
-        &[("sleep", "return sh('sleep 10 & echo $! > child.pid; wait')")],
+        &[(
+            "sleep",
+            "return sh('sleep 10 & echo $! > child.pid; wait', {access='full'})",
+        )],
+        None,
+        1,
     );
     let elapsed = started.elapsed();
     let error = output(&app, "sleep");
@@ -443,13 +504,15 @@ fn json_decodes_null_and_round_trips_nested_tables() {
 
         return json.decode(json.encode(value))
     "#;
-    let app = approved_calls("json_round_trip", &[("json", code)]);
+    let app = lua_calls("json_round_trip", &[("json", code)]);
 
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&output(&app, "json")).unwrap(),
         json!({"item":{"count":2,"tags":["a","b"]}})
     );
 }
+
+const LOCAL_HTTP: &str = "agent.config({permissions={http={allow={'127.0.0.1'}}}})";
 
 #[test]
 fn http_get_returns_bodies_reports_errors_and_follows_redirects() {
@@ -480,7 +543,7 @@ fn http_get_returns_bodies_reports_errors_and_follows_redirects() {
             .unwrap();
         }
     });
-    let app = approved_calls(
+    let app = configured_calls(
         "http_get_responses",
         &[
             ("ok", &format!("return http.get('http://{addr}/ok')")),
@@ -500,6 +563,8 @@ fn http_get_returns_bodies_reports_errors_and_follows_redirects() {
                 &format!("return http.get('http://{addr}/redirect')"),
             ),
         ],
+        Some(LOCAL_HTTP),
+        0,
     );
 
     assert_eq!(output(&app, "ok"), "first");
@@ -513,14 +578,19 @@ fn http_get_times_out_when_the_server_never_answers() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let code = format!("return http.get('http://{addr}/')");
-    let app = approved_calls("http_get_timeout", &[("request", &code)]);
+    let app = configured_calls(
+        "http_get_timeout",
+        &[("request", &code)],
+        Some(LOCAL_HTTP),
+        0,
+    );
     let error = output(&app, "request");
     assert!(error.contains("timeout"), "{error}");
 }
 
 #[test]
 fn run_lua_without_init_recovers_after_timeout() {
-    let app = approved_calls(
+    let app = lua_calls(
         "run_lua_without_init_recovers_after_timeout",
         &[("spin", "while true do end"), ("next", "return 'ready'")],
     );
@@ -793,4 +863,368 @@ fn permissions_merge_separately_from_rig_settings() {
         setup.permissions,
         json!({"paths":{"read":["a"]}, "shell":{"deny":["z"], "allow":["ls"]}})
     );
+}
+
+#[test]
+fn lua_guard_session_is_shared_with_read_in_both_directions() {
+    let init = r#"
+        agent.tool({name="outside",description="Read outside",run=function()
+            fs.write("local", "ok")
+            assert(fs.read("local")=="ok")
+            return fs.read("../second/file") .. fs.read("../first/file")
+        end})
+    "#;
+    let model = Model::from_stream_turns([
+        calls(
+            "lua",
+            "run_lua",
+            json!({"code":"return fs.read('../first/file') .. fs.read('../first/file')"}),
+        ),
+        calls("covered", "read", json!({"path":"../first/file"})),
+        calls("builtin", "read", json!({"path":"../second/file"})),
+        calls("plugin", "outside", json!({})),
+        calls(
+            "write",
+            "run_lua",
+            json!({"code":"for i=1,3 do fs.write('../first/file',tostring(i)) end return fs.read('../first/file')"}),
+        ),
+        reply("done"),
+    ]);
+    let (mut app, agent, run) = app_with("lua_guard_session", &model, Some(init), 5);
+    let root = RigHome::of(app.world()).root().to_owned();
+    for dir in ["first", "second"] {
+        fs::create_dir(root.join(dir)).unwrap();
+        fs::write(root.join(dir).join("file"), dir).unwrap();
+    }
+
+    app.insert_resource(Answers::new(
+        ["allow", "session", "session", "allow", "session"].map(Answer::choice),
+    ));
+    send(&mut app, agent, "Go.");
+    run(&mut app, |world| world.resource::<Ended>().0.len() == 1);
+    assert_eq!(output(&app, "lua"), "firstfirst");
+    assert!(output(&app, "covered").contains("first"));
+    assert!(output(&app, "builtin").contains("second"));
+    assert_eq!(output(&app, "plugin"), "secondfirst");
+    assert_eq!(output(&app, "write"), "3");
+    assert_eq!(
+        app.world().resource::<Answers>().asked,
+        [
+            "Allow `run_lua`?",
+            "Allow `run_lua`?",
+            "Allow `read`?",
+            "Allow `run_lua`?",
+            "Allow `run_lua`?"
+        ]
+    );
+}
+
+#[test]
+fn lua_guard_plugin_and_slash_questions() {
+    let init = r#"
+        local write = fs.write
+        agent.tool({name="attempt",description="Write",run=function()
+            local ok,err=pcall(write,"../outside","failed")
+            assert(not ok)
+            return tostring(err)
+        end})
+        agent.command("touch","Write",function()
+            write("../outside","done")
+            return "wrote file"
+        end)
+    "#;
+    let model = Model::from_stream_turns([calls("call", "attempt", json!({})), reply("done")]);
+    let (mut app, agent, run) = app_with("lua_guard_plugin", &model, Some(init), 2);
+    app.insert_resource(Answers::new([
+        Answer::choice("deny").with_text("private note"),
+        Answer::choice("allow"),
+    ]));
+    send(&mut app, agent, "Go.");
+    run(&mut app, |world| world.resource::<Ended>().0.len() == 1);
+    assert!(output(&app, "call").contains("private note"));
+    let path = RigHome::of(app.world()).root().join("outside");
+    assert!(!path.exists());
+    send(&mut app, agent, "/touch");
+    run(&mut app, |world| {
+        world
+            .resource::<Collected<Notice>>()
+            .0
+            .iter()
+            .any(|notice| notice.text == "wrote file")
+    });
+    assert_eq!(fs::read_to_string(path).unwrap(), "done");
+    assert_eq!(
+        app.world().resource::<Answers>().asked,
+        ["Allow `attempt`?", "Allow `/touch`?"]
+    );
+}
+
+#[test]
+fn lua_guard_denials_and_shell_options() {
+    let init = r#"agent.config({permissions={paths={deny={"blocked"}},shell={deny={"echo blocked"}},http={deny={"localhost"}}}})"#;
+    let code = r#"
+        for _,options in {false,42,"full",{},{access="bad"},{access="full",extra=true},{other=true}} do
+            local ok,err=pcall(sh,"true",options)
+            assert(not ok and string.find(tostring(err),"access"))
+        end
+        assert(not pcall(http.get,"file:///tmp/invalid"))
+        return "ok"
+    "#;
+    let app = configured_calls(
+        "lua_guard_denials",
+        &[
+            ("path", "return fs.read('blocked')"),
+            ("auth", "return fs.read('../data/auth/key')"),
+            ("shell", "return sh('echo blocked')"),
+            ("host", "return http.get('http://localhost/')"),
+            ("options", code),
+        ],
+        Some(init),
+        0,
+    );
+    for id in ["path", "auth", "shell", "host"] {
+        assert!(
+            output(&app, id).contains("permission rule"),
+            "{}",
+            output(&app, id)
+        );
+    }
+
+    assert_eq!(output(&app, "options"), "ok");
+}
+
+#[test]
+fn lua_guard_require_confines_new_modules() {
+    let init = r#"agent.tool({name="load",description="Load",run=function() return require("escape") end})"#;
+    let model = Model::from_stream_turns([
+        calls("lua", "run_lua", json!({"code":"return require('escape')"})),
+        calls("plugin", "load", json!({})),
+        reply("done"),
+    ]);
+    let (mut app, agent, run) = app_with("lua_guard_require", &model, Some(init), 0);
+    let root = RigHome::of(app.world()).root().to_owned();
+    fs::write(root.join("outside.lua"), "return 'escaped'").unwrap();
+    std::os::unix::fs::symlink("../outside.lua", root.join("lua/escape.lua")).unwrap();
+    send(&mut app, agent, "Go.");
+    run(&mut app, |world| world.resource::<Ended>().0.len() == 1);
+    for id in ["lua", "plugin"] {
+        assert!(output(&app, id).contains("outside the Lua directory"));
+    }
+}
+
+fn question(app: &mut App) -> Entity {
+    poll(app, "permission question", |world| {
+        world
+            .query_filtered::<Entity, With<Ask>>()
+            .iter(world)
+            .next()
+            .is_some()
+    });
+    let world = app.world_mut();
+    world
+        .query_filtered::<Entity, With<Ask>>()
+        .single(world)
+        .unwrap()
+}
+
+#[test]
+fn lua_guard_wait_pauses_timeout_and_prevents_nudge() {
+    let code = "return sh('printf done',{access='full'}).stdout";
+    let model =
+        Model::from_stream_turns([calls("lua", "run_lua", json!({"code":code})), reply("done")]);
+    let (mut app, agent, run) = app_with("lua_guard_timeout", &model, None, 0);
+    app.world_mut().spawn(Answerer { agent: Some(agent) });
+    NudgePlugin {
+        after: Duration::from_millis(150),
+    }
+    .install(app.world_mut());
+    send(&mut app, agent, "Go.");
+    let ask = question(&mut app);
+    let call = app.world().get::<HoldOf>(ask).unwrap().0;
+    std::thread::sleep(Duration::from_millis(400));
+    for _ in 0..4 {
+        app.update();
+    }
+
+    assert!(app.world().get::<Foreground>(call).is_some());
+    assert_eq!(model.requests().len(), 1);
+    app.world_mut()
+        .get_mut::<Decision>(ask)
+        .unwrap()
+        .decide(Decider::Person, Answer::choice("allow").outcome());
+    run(&mut app, |world| world.resource::<Ended>().0.len() == 1);
+    assert_eq!(output(&app, "lua"), "done");
+    assert!(app.world().get::<Foreground>(call).is_none());
+}
+
+#[test]
+fn lua_guard_stop_cancels_questions_and_releases_vm() {
+    let code = "pcall(fs.read,'../outside'); fs.write('continued','bad')";
+    let init =
+        format!("agent.tool({{name='attempt',description='Read',run=function() {code} end}})");
+    for (name, args) in [("run_lua", json!({"code":code})), ("attempt", json!({}))] {
+        let (mut app, agent, root) =
+            interrupt_app(&format!("lua_guard_stop_{name}"), &init, name, args);
+        app.world_mut().spawn(Answerer { agent: Some(agent) });
+        send(&mut app, agent, "Go.");
+        question(&mut app);
+        app.world_mut().trigger(StopTurn::new(agent));
+        check_next_turn(&mut app, agent);
+        assert!(!root.join("continued").exists());
+    }
+}
+
+#[test]
+fn lua_guard_redirect_checks_new_host_before_contact() {
+    let first = TcpListener::bind("127.0.0.1:0").unwrap();
+    let second = TcpListener::bind("127.0.0.1:0").unwrap();
+    second.set_nonblocking(true).unwrap();
+    let port = second.local_addr().unwrap().port();
+    let url = format!("http://{}/", first.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = first.accept().unwrap();
+        let mut lines = BufReader::new(&stream).lines();
+        while !lines.next().unwrap().unwrap().is_empty() {}
+
+        write!(stream,"HTTP/1.1 302 Found\r\nLocation: http://localhost:{port}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+    });
+    let model = Model::from_stream_turns([
+        calls(
+            "redirect",
+            "run_lua",
+            json!({"code":format!("return http.get('{url}')")}),
+        ),
+        reply("done"),
+    ]);
+    let (mut app, agent, run) = app_with("lua_guard_redirect", &model, Some(LOCAL_HTTP), 1);
+    app.insert_resource(Answers::new([Answer::choice("session")]));
+    send(&mut app, agent, "Go.");
+    run(&mut app, |world| world.resource::<Ended>().0.len() == 1);
+    server.join().unwrap();
+    assert_eq!(
+        app.world().resource::<Answers>().asked,
+        ["Allow `run_lua`?"]
+    );
+    let error = output(&app, "redirect");
+    assert!(error.contains("http.allow"), "{error}");
+    assert!(second.accept().is_err());
+}
+
+#[test]
+fn lua_guard_lost_question_unblocks_worker() {
+    let model = Model::from_stream_turns([
+        calls(
+            "lua",
+            "run_lua",
+            json!({"code":"return fs.read('../outside')"}),
+        ),
+        reply("done"),
+    ]);
+    let (mut app, agent, run) = app_with("lua_guard_lost", &model, None, 0);
+    app.world_mut().spawn(Answerer { agent: Some(agent) });
+    send(&mut app, agent, "Go.");
+    let ask = question(&mut app);
+    app.world_mut().despawn(ask);
+    run(&mut app, |world| world.resource::<Ended>().0.len() == 1);
+    assert!(output(&app, "lua").contains("interrupted"));
+}
+
+#[test]
+fn lua_guard_once_expires_and_private_addresses_need_configuration() {
+    let code = r#"
+        for i=1,2 do
+            assert(sh("printf ok",{access="full"}).stdout=="ok")
+        end
+        return http.get("http://[::ffff:127.0.0.1]/")
+    "#;
+    let app = configured_calls("lua_guard_once", &[("lua", code)], None, 3);
+    assert!(output(&app, "lua").contains("http.allow"));
+}
+
+#[test]
+fn private_addresses_are_recognized() {
+    for address in [
+        "127.0.0.1",
+        "0.1.2.3",
+        "10.0.0.1",
+        "100.64.0.1",
+        "169.254.169.254",
+        "172.16.0.1",
+        "192.168.1.1",
+        "255.255.255.255",
+        "::1",
+        "::",
+        "fd00::1",
+        "fe80::1",
+        "::ffff:127.0.0.1",
+    ] {
+        assert!(host::private(address.parse().unwrap()), "{address}");
+    }
+
+    for address in ["1.1.1.1", "100.128.0.1", "172.32.0.1", "2606:4700::1111"] {
+        assert!(!host::private(address.parse().unwrap()), "{address}");
+    }
+}
+
+#[test]
+fn lua_guard_closing_a_question_stops_the_script() {
+    let code = "while true do pcall(fs.read, '../outside') end";
+    let init = format!(
+        r#"agent.tool({{ name = "ask", description = "Ask", run = function() {code} end }})"#
+    );
+    let model = Model::from_stream_turns([
+        calls("fresh", "run_lua", json!({ "code": code })),
+        calls("resident", "ask", json!({})),
+        calls("next", "add", json!({ "a": 1, "b": 2 })),
+        reply("done"),
+    ]);
+    let init = format!("{INIT}\n{init}");
+    let (home, setup) = setup_with_timeout("lua_guard_close", Some(&init), Duration::from_secs(20));
+    let (mut app, agent, _) = app_from_setup(home, setup, &model, 1);
+    app.insert_resource(Answers::new([]));
+    send(&mut app, agent, "Go.");
+    for _ in 0..2 {
+        poll(&mut app, "question to close", |world| {
+            let mut asks = world.query_filtered::<&mut Decision, (With<Ask>, Without<Outcome>)>();
+
+            asks.iter_mut(world)
+                .any(|mut decision| decision.decide(Decider::Person, Outcome::refused("closed")))
+        });
+    }
+
+    poll(&mut app, "turn to end", |world| {
+        world.resource::<Ended>().0.len() == 1
+    });
+    for call in ["fresh", "resident"] {
+        assert!(output(&app, call).contains("interrupted"));
+    }
+
+    assert_eq!(output(&app, "next"), "3");
+}
+
+#[test]
+fn lua_guard_asks_once_for_a_refused_operation() {
+    let code = r#"
+        local last
+        for _ = 1, 3 do
+            local ok, err = pcall(fs.read, "../outside")
+            assert(not ok)
+            last = tostring(err)
+        end
+
+        return last
+    "#;
+    let model = Model::from_stream_turns([
+        calls("refused", "run_lua", json!({ "code": code })),
+        reply("done"),
+    ]);
+    let (mut app, agent, run) = app_with("lua_guard_refused", &model, None, 1);
+    app.insert_resource(Answers::new([
+        Answer::choice("deny").with_text("not that file")
+    ]));
+    send(&mut app, agent, "Go.");
+    run(&mut app, |world| world.resource::<Ended>().0.len() == 1);
+
+    assert!(output(&app, "refused").contains("not that file"));
+    assert_eq!(app.world().resource::<Answers>().asked.len(), 1);
 }

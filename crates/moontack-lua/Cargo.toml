@@ -5,6 +5,8 @@ edition = "2024"
 publish = false
 
 [dependencies]
+guard.workspace = true
+permissions.workspace = true
 rig-basics = { workspace = true }
 rig-harness = { workspace = true }
 bevy_ecs = { workspace = true }

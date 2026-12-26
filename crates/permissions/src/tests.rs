@@ -115,6 +115,8 @@ fn hosts_are_exact_and_denies_win() {
     grants.add(request(policy.host(&grants, "[::1]")).grant);
     assert_eq!(policy.host(&grants, "0:0:0:0:0:0:0:1"), Allow);
     assert_eq!(policy.host(&grants, "API.example.com"), Allow);
+    assert!(policy.explicitly_allows_host("EXAMPLE.com."));
+    assert!(!policy.explicitly_allows_host("API.example.com"));
     assert!(matches!(policy.host(&grants, "blocked"), Deny(_)));
     assert!(matches!(policy.host(&grants, "bad:443"), Deny(_)));
 }

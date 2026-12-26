@@ -76,9 +76,9 @@ struct Chosen;
 impl PluginGroup for Chosen {
     fn build(self) -> PluginGroupBuilder {
         PluginGroupBuilder::start::<Self>()
-            .add(Loaded::<rig_basics::agents_md::AgentsMdPlugin>::new(
-                "rig-basics",
-                "rig ba13f96",
+            .add(Loaded::<crate::agents_md::AgentsMdPlugin>::new(
+                "moontack",
+                "workspace",
             ))
             .add(Loaded::<rig_basics::models::ModelsPlugin>::new(
                 "rig-basics",

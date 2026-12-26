@@ -5,6 +5,7 @@ use std::rc::Rc;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
+use guard::Guard;
 use mlua::{Function, Lua, Table, Value, VmState};
 
 use rig_harness::prelude::{Processes, ProjectRoot};
@@ -42,9 +43,15 @@ impl VmConfig {
         Ok((lua, deadline))
     }
 
-    pub fn run(&self, code: &str, token: Option<Arc<CancelToken>>) -> mlua::Result<String> {
+    pub fn run(
+        &self,
+        code: &str,
+        token: Option<Arc<CancelToken>>,
+        guard: Option<Guard>,
+    ) -> mlua::Result<String> {
         let (lua, _) = self.create(Rc::new(RefCell::new(token)))?;
 
+        lua.set_app_data(host::Runtime(guard));
         result_text(&lua, lua.load(code).call(())?)
     }
 }
@@ -92,6 +99,7 @@ type Reply = Result<String, String>;
 struct Job {
     call: Call,
     token: Option<Arc<CancelToken>>,
+    guard: Option<Guard>,
     scope: Scope,
     reply: mpsc::Sender<Reply>,
 }
@@ -132,15 +140,16 @@ impl PluginVm {
         name: String,
         arguments: serde_json::Value,
         token: Option<Arc<CancelToken>>,
+        guard: Option<Guard>,
     ) -> Reply {
-        self.call(Call::Tool { name, arguments }, token)
+        self.call(Call::Tool { name, arguments }, token, guard)
     }
 
-    pub fn run_command(&self, name: String, text: String) -> Reply {
-        self.call(Call::Command { name, text }, None)
+    pub fn run_command(&self, name: String, text: String, guard: Option<Guard>) -> Reply {
+        self.call(Call::Command { name, text }, None, guard)
     }
 
-    fn call(&self, call: Call, token: Option<Arc<CancelToken>>) -> Reply {
+    fn call(&self, call: Call, token: Option<Arc<CancelToken>>, guard: Option<Guard>) -> Reply {
         let stopped = || "the Lua thread stopped".to_owned();
         let (reply, answer) = mpsc::channel();
         let scope = Scope::current().unwrap_or_default();
@@ -148,6 +157,7 @@ impl PluginVm {
             .send(Job {
                 call,
                 token,
+                guard,
                 scope,
                 reply,
             })
@@ -189,6 +199,7 @@ fn run_vm(
             continue;
         }
 
+        lua.set_app_data(host::Runtime(job.guard));
         current.replace(job.token);
         deadline.set(Instant::now() + config.timeout);
         let result = job
@@ -200,11 +211,15 @@ fn run_vm(
 }
 
 fn install_interrupt(lua: &Lua, current: CurrentToken, deadline: Deadline, timeout: Duration) {
-    lua.set_interrupt(move |_| {
-        if current
-            .borrow()
-            .as_deref()
-            .is_some_and(CancelToken::is_cancelled)
+    lua.set_interrupt(move |lua| {
+        let closed = lua
+            .app_data_ref::<host::Runtime>()
+            .is_some_and(|runtime| runtime.0.as_ref().is_some_and(Guard::stopped));
+        if closed
+            || current
+                .borrow()
+                .as_deref()
+                .is_some_and(CancelToken::is_cancelled)
         {
             return Err(mlua::Error::runtime(INTERRUPTED));
         }
@@ -360,6 +375,17 @@ fn require(lua: &Lua, modules: &Path, loaded: &Table, name: &str) -> mlua::Resul
     }
 
     let path = modules.join(name.replace('.', "/")).with_extension("lua");
+    let path = if lua.app_data_ref::<host::Runtime>().is_some() {
+        let root = modules.canonicalize()?;
+        let resolved = path.canonicalize()?;
+        if !resolved.starts_with(root) {
+            return Err(mlua::Error::runtime("Module is outside the Lua directory"));
+        }
+
+        resolved
+    } else {
+        path
+    };
     let source = std::fs::read_to_string(&path)
         .map_err(|error| mlua::Error::runtime(format!("{}: {error}", path.display())))?;
     let module: Value = lua

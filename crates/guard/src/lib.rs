@@ -1,4 +1,7 @@
 mod shell;
+mod worker;
+
+pub use worker::{Guard, Workers};
 
 #[cfg(test)]
 mod tests;
@@ -68,9 +71,11 @@ impl Plugin for GuardPlugin {
                 (answered, release, gate)
                     .chain()
                     .in_set(Stage::Gate)
+                    .after(CommandSystems)
                     .before(ApprovalSystems)
                     .before(AskSystems),
             );
+        worker::install(app);
         shell::extend(app.world_mut());
     }
 }
@@ -128,6 +133,7 @@ fn permissions(
 #[derive(PartialEq, Clone)]
 enum Target {
     File(PathBuf, FileAccess),
+    Host(String),
     Command {
         text: String,
         cwd: Option<String>,
@@ -138,6 +144,7 @@ enum Target {
 impl Target {
     fn describe(&self, state: &State) -> String {
         match self {
+            Self::Host(host) => format!("Connect to {host}"),
             Self::File(path, access) => format!("{access:?} {}", path.display()),
             Self::Command { text, cwd, access } => {
                 let mut body = text.clone();
@@ -162,6 +169,7 @@ impl Target {
 
     fn judge(&self, policy: &Policy, grants: &Grants) -> Verdict {
         match self {
+            Self::Host(host) => policy.host(grants, host),
             Self::File(path, access) => policy.file(grants, *access, path),
             Self::Command { text, access, .. } => policy.command(grants, text, *access),
         }
@@ -177,27 +185,52 @@ struct Pending {
     grants: Vec<Grant>,
 }
 
+type AnsweredQuestion<'a> = (
+    Entity,
+    &'a Pending,
+    &'a Outcome,
+    &'a HoldOf,
+    Option<&'a worker::Waiting>,
+);
+
 fn answered(
-    asks: Query<(Entity, &Pending, &Outcome, &HoldOf), Added<Outcome>>,
+    asks: Query<AnsweredQuestion, Added<Outcome>>,
     mut effects: Query<(&mut Decision, Option<&mut Once>), Without<Ask>>,
     guard: Res<GuardPlugin>,
     mut saved: ResMut<SavedGrants>,
     mut commands: Commands,
 ) {
-    for (ask, pending, outcome, &HoldOf(effect)) in &asks {
+    for (ask, pending, outcome, &HoldOf(effect), waiting) in &asks {
         commands.entity(ask).remove::<HoldOf>();
-        let Ok((mut decision, once)) = effects.get_mut(effect) else {
-            continue;
+        let mut effect_state = if waiting.is_some() {
+            None
+        } else {
+            effects.get_mut(effect).ok()
         };
-        match Answer::of(outcome) {
+        if waiting.is_none() && effect_state.is_none() {
+            continue;
+        }
+
+        let answer = Answer::of(outcome);
+        if waiting.is_some() && answer.is_none() {
+            commands.entity(ask).remove::<worker::Waiting>();
+
+            continue;
+        }
+
+        let result = match answer {
             Some(answer) if answer.is("allow") => {
-                if let Some(mut once) = once {
-                    once.0.extend_from_slice(&pending.targets);
-                } else {
-                    commands
-                        .entity(effect)
-                        .insert(Once(pending.targets.clone()));
+                if let Some((_, once)) = effect_state.take() {
+                    if let Some(mut once) = once {
+                        once.0.extend_from_slice(&pending.targets);
+                    } else {
+                        commands
+                            .entity(effect)
+                            .insert(Once(pending.targets.clone()));
+                    }
                 }
+
+                Ok(())
             }
             Some(answer) if answer.is("session") => {
                 let mut grants = guard.0.grants();
@@ -206,6 +239,7 @@ fn answered(
                 }
 
                 saved.0 = grants.iter().cloned().collect();
+                Ok(())
             }
             answer => {
                 let note = answer.and_then(|answer| answer.text);
@@ -213,8 +247,13 @@ fn answered(
                     Some(reason) if !reason.is_empty() => format!("The user denied this: {reason}"),
                     _ => "The user denied this.".to_owned(),
                 };
-                decision.decide(Decider::Person, Outcome::refused(why));
+                Err(why)
             }
+        };
+        if let Some(waiting) = waiting {
+            waiting.0.send(result).ok();
+        } else if let (Some((mut decision, _)), Err(why)) = (effect_state, result) {
+            decision.decide(Decider::Person, Outcome::refused(why));
         }
     }
 }
@@ -222,7 +261,7 @@ fn answered(
 type OpenQuestion = (With<HoldOf>, Without<Outcome>);
 
 fn release(
-    mut asks: Query<(Entity, &Pending, &mut Decision), OpenQuestion>,
+    mut asks: Query<(Entity, &Pending, &mut Decision, Option<&worker::Waiting>), OpenQuestion>,
     guard: Res<GuardPlugin>,
     saved: Res<SavedGrants>,
     mut commands: Commands,
@@ -233,7 +272,7 @@ fn release(
 
     let state = &guard.0;
     let grants = state.grants();
-    for (ask, pending, mut decision) in &mut asks {
+    for (ask, pending, mut decision, waiting) in &mut asks {
         if pending
             .targets
             .iter()
@@ -243,6 +282,10 @@ fn release(
                 Answer::choice("session").outcome(),
             )
         {
+            if let Some(waiting) = waiting {
+                waiting.0.send(Ok(())).ok();
+            }
+
             commands.entity(ask).remove::<HoldOf>();
         }
     }
@@ -376,22 +419,40 @@ fn gate(
         }
 
         let agent = agent.map(|a| a.0);
-        let body = pending
+        let ask = match pending.question(name, state, agent, &answerers) {
+            Ok(ask) => ask,
+            Err(reason) => {
+                decision.decide(Decider::plugin("guard"), Outcome::refused(reason));
+
+                continue;
+            }
+        };
+        let mut question = commands.spawn((ask, pending, HoldOf(entity)));
+        if let Some(agent) = agent {
+            question.insert(ForAgent(agent));
+        }
+    }
+}
+
+impl Pending {
+    fn question(
+        &self,
+        name: &str,
+        state: &State,
+        agent: Option<Entity>,
+        answerers: &Answerers,
+    ) -> Result<Ask, String> {
+        let body = self
             .targets
             .iter()
             .map(|target| target.describe(state))
             .collect::<Vec<_>>()
             .join("\n");
         if !answerers.can_answer(agent) {
-            decision.decide(
-                Decider::plugin("guard"),
-                Outcome::refused(format!("Needs permission and nobody can answer: {body}")),
-            );
-
-            continue;
+            return Err(format!("Needs permission and nobody can answer: {body}"));
         }
 
-        let scopes = pending
+        let scopes = self
             .grants
             .iter()
             .flat_map(Grant::scopes)
@@ -403,9 +464,6 @@ fn gate(
             .choice("allow", "Allow once")
             .choice("session", format!("Allow for this session: {scopes}"))
             .free_text();
-        let mut question = commands.spawn((ask, pending, HoldOf(entity)));
-        if let Some(agent) = agent {
-            question.insert(ForAgent(agent));
-        }
+        Ok(ask)
     }
 }

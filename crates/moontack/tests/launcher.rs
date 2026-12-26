@@ -2,6 +2,7 @@ mod support;
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::os::unix::fs::symlink;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 
@@ -221,7 +222,10 @@ fn print_command_writes_to_stderr_without_saving_a_session() {
 fn resumed_tool_runs_in_original_project() {
     let project = Project::new();
     let session = project.saved_session();
-    let output = project.run("elsewhere", &["-r", &session, "-p", "CWD"]);
+    let output = project.run(
+        "elsewhere",
+        &["-r", &session, "--answer=allow", "-p", "CWD"],
+    );
     output.answer("TOOL=");
     assert!(
         output
@@ -484,4 +488,49 @@ fn guard_shell_schema_git_config_and_private_temp_cleanup() {
         serde_json::json!(["network", "full"])
     );
     assert!(shell["description"].as_str().unwrap().contains("$TMPDIR"));
+}
+
+#[test]
+fn lua_guard_shell_sandbox_network_and_full() {
+    let project = Project::new();
+    fs::write(project.root.join("outside"), "OUTSIDE-OK").unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let command = format!(
+        r#"echo PROJECT-OK; cat ../outside 2>/dev/null || echo blocked; if test -n "${{LAB_KEY+x}}"; then echo LEAK; fi; /bin/bash -c 'echo hello >/dev/tcp/127.0.0.1/{port}' 2>/dev/null"#
+    );
+    for access in ["nil", "{access='network'}", "{access='full'}"] {
+        let code = format!("return sh([[{command}]], {access}).stdout");
+        let output = guarded(&project, "run_lua", serde_json::json!({"code":code}));
+        output.answer("PROJECT-OK");
+        assert!(!output.stdout.contains("LEAK"));
+        assert_eq!(
+            output.stdout.contains("OUTSIDE-OK"),
+            access == "{access='full'}",
+            "{output:?}"
+        );
+        assert_eq!(listener.accept().is_ok(), access != "nil", "{output:?}");
+    }
+}
+
+#[test]
+fn instructions_do_not_follow_links_out_of_their_directory() {
+    let project = Project::new();
+    let work = project.root.join("project/nested");
+    fs::create_dir_all(&work).unwrap();
+    fs::create_dir(project.root.join("project/.git")).unwrap();
+    fs::write(project.root.join("outside"), "OUTSIDE-RULE").unwrap();
+    fs::write(project.root.join("project/CLAUDE.md"), "PARENT-RULE").unwrap();
+    symlink("CLAUDE.md", project.root.join("project/AGENTS.md")).unwrap();
+    symlink("../../outside", work.join("AGENTS.md")).unwrap();
+    fs::create_dir_all(project.root.join("data")).unwrap();
+    fs::write(project.root.join("data/AGENTS.md"), "USER-RULE").unwrap();
+    project
+        .run("project/nested", &["-p", "hello"])
+        .answer("MOCK-OK");
+    let request = project.request().body.to_string();
+    assert!(request.contains("PARENT-RULE"));
+    assert!(request.contains("USER-RULE"));
+    assert!(!request.contains("OUTSIDE-RULE"));
 }

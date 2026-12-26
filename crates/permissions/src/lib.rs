@@ -151,6 +151,10 @@ impl Policy {
         })
     }
 
+    pub fn explicitly_allows_host(&self, host: &str) -> bool {
+        normalize_host(host).is_some_and(|name| self.http.allow.contains(&name))
+    }
+
     pub fn host(&self, grants: &Grants, host: &str) -> Verdict {
         let Some(target) = normalize_host(host) else {
             return Verdict::Deny("Invalid HTTP host".into());
