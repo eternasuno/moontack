@@ -269,7 +269,7 @@ agent.config({
 })
 ```
 
-- **路径**：文件或目录，目录包含全部下级；相对路径从项目目录算。`write` 包含读取。先解析 `..` 和符号链接再比较。这些路径同时用于沙箱。
+- **路径**：文件或目录，目录包含全部下级，须是 UTF-8；相对路径从项目目录算。`write` 包含读取。先解析 `..` 和符号链接再比较。这些路径同时用于沙箱。
 - **命令**：按文本比较，写法与 maki 相同。`git *` 匹配 `git` 和带任意参数的 `git`，`git*` 匹配以 `git` 开头的文本，`*` 匹配全部，不带 `*` 要求完全相同。`network` 和 `full` 表示命令可直接以该权限运行。
 - **`default`**：`paths`、`shell`、`http` 都可以设置，决定没有规则匹配时是 `ask`（默认）、`allow` 还是 `deny`。`allow` 不适用于受保护的文件、`access` 和看不透的命令，这些仍要询问。`deny` 会拒绝所有没有获准的命令，只有命中 `ask` 规则的才询问；受保护的文件仍是询问。
 - **优先级**：拒绝 > 询问 > 允许 > `default`。会话授权能满足询问，不能越过拒绝。
@@ -289,12 +289,15 @@ agent.config({
 - **解释器**：固定用 `/bin/sh -c`，去掉 `ENV`、`BASH_ENV` 等会自动执行代码的变量。
 - **沙箱不可用**：不静默降级，每条命令都按 `access = "full"` 处理并写明原因；只有 `full` 规则或用户回答能放行。
 
-已在 aarch64 macOS 27.3.1 上用简化的策略验证：主目录、密钥文件的读写会被拒绝，经符号链接和子进程也一样；项目内读写和 `git status` 正常；禁止联网有效；每条命令多约 10 ms。`cargo` 需要放行 `~/.cargo` 的部分路径。Linux 还没有验证。
+- **macOS 放行的系统服务**只有用户名查询，以及允许联网时的证书验证。另外放行列出根目录 `/`（否则程序无法启动）和信号量。
+- **git**：读不到用户的 git 配置时 git 会直接报错退出，所以没有放行 `~/.gitconfig` 或 `~/.config/git` 时，传入 `GIT_CONFIG_GLOBAL=/dev/null`。这时提交没有用户身份，需要的话放行这些路径。
+
+每条命令多约 10 ms。`cargo` 需要放行 `~/.cargo` 的部分路径，或把 `CARGO_HOME` 设在项目内。
 
 **实现顺序**，每项单独提交：
 
 - [x] **规则**：新建 `crates/permissions`，不依赖 rig。包括配置、路径判断、命令拆分、会话授权。除单元测试外，还随机生成命令，把规则放行的 32 万条交给 `/bin/sh` 和 `dash` 执行，没有发现多执行的程序；升级 tree-sitter-bash 或改动 `shell.rs` 后要重做。
-- [ ] **沙箱**：内部入口，macOS 和 Linux 两种实现，用真实进程测试。
+- [x] **沙箱**：`crates/sandbox`，内部入口，macOS 和 Linux 两种实现，用真实进程测试。在 aarch64 macOS 27.3.1 和 aarch64 Alpine 3.25（内核 7.3，QEMU，root 和普通用户）上通过；x86_64 Linux 只编译过，内核 6.2 附近的旧版本没有测。
 - [ ] **接入工具**：移除 `ApprovalPlugin` 和 `AgentsMdPlugin`，换成自己的。保留 rig 的 `shell` 注册以沿用界面，扩展它的参数定义，并在每次调用时换上带沙箱的执行方式；不能改共用的 `Processes`，否则会影响剪贴板和 `key_command`。
 - [ ] **接入 Lua**：`fs`、`sh`、`http` 在执行中途询问并等待回答。
 - [ ] 重跑第 3 步受影响的项目，更新“Lua API”和“已知限制”。
@@ -315,16 +318,18 @@ agent.config({
 
 - `access = "full"` 的命令不受任何文件限制，包括读取密钥，确认框要写明这一点。
 - 命令规则只看命令文本，拦不住换一种写法（如 `/usr/bin/git push`、`git -c a=b push`、`env git push`）和 `make`、脚本等间接执行的命令，所以拒绝规则只防误操作；真正的限制来自沙箱。
-- Linux 的 Landlock 不能在可写目录里排除子路径而不影响在其上级目录新建文件，所以沙箱内的命令可以写 `.git/hooks` 和 `.git/config`；macOS 可以拦住。`auth/`、`paths.deny` 和配置目录通过逐项放行同级目录来排除，代价是不能在它们的上级目录里直接新建文件。
+- Linux 的 Landlock 不能在可写目录里排除子路径而不影响在其上级目录新建文件，所以沙箱内的命令可以写 `.git/hooks` 和 `.git/config`；macOS 可以拦住。`auth/`、`paths.deny` 和配置目录通过逐项放行同级目录来排除，代价是不能在它们的上级目录里直接新建文件，例如 `deny = { ".env" }` 时不能在项目根目录新建文件；被排除目录里的文件名仍可见，内容不可读；同级条目越多，每次启动命令越慢。
 - 项目里事先存在的硬链接如果指向外部文件，从路径上分辨不出来，会被当作项目内的文件。
 - 文件工具在检查之后、打开之前，路径可能被同时运行的命令换成符号链接。rig 的文件工具按路径操作，无法完全消除这个间隙，只在执行前再查一次。
 - 不能使用本地套接字，沙箱内的 SSH agent、Docker 等会失败，需要 `full`。
+- macOS 的沙箱拦不住读取同一用户其他进程的命令行和环境变量（`procargs2`）。发布版用 `restrict` 签名标志隐藏 Moontack 自己的环境变量，但启动它的 shell 等进程仍可能暴露。所以密钥应该用 `auth login` 保存，不用 `key_env`。
+- Linux 沙箱里没有 `/proc` 和 `/dev/shm`，依赖它们的程序会失败，如 Python 的 `multiprocessing`。
 - macOS 的沙箱不能嵌套，自带沙箱的程序要用 `access = "full"`。
 
 ### 5. 发布
 
 - [ ] 为 Linux 和 macOS 的 x86_64、aarch64 构建可执行文件，附带所用依赖的许可证，包括 `crates/moontack/LICENSE-rig`。
-- [ ] macOS 打包时去掉 nix 依赖：devenv 编译出的文件会链接 `/nix/store` 里的 libiconv，在没有 nix 的机器上无法启动。用 `install_name_tool -change <nix 路径> /usr/lib/libiconv.2.dylib` 替换，再用 `codesign -f -s -` 重新签名；用 `otool -L` 确认没有 `/nix/store`。已在副本上验证可行。
+- [ ] macOS 打包时去掉 nix 依赖：devenv 编译出的文件会链接 `/nix/store` 里的 libiconv，在没有 nix 的机器上无法启动。用 `install_name_tool -change <nix 路径> /usr/lib/libiconv.2.dylib` 替换，再用 `codesign -f -s - -o restrict` 重新签名（`restrict` 用来隐藏环境变量，见第 4 步）；用 `otool -L` 确认没有 `/nix/store`。已在副本上验证可行。
 
 完成标准：在每个平台的干净环境里，下载、用 `init.lua` 配置模型、对话和加载 Lua 插件都能成功。
 
